@@ -14,7 +14,7 @@ settings = get_settings()
 
 INJECT_TIMEOUT_SEC = 0.32
 OUTGOING_TIMEOUT_SEC = 0.55
-PANEL_SEND_TIMEOUT_SEC = 0.38
+PANEL_SEND_TIMEOUT_SEC = 0.28
 OUTGOING_SENDER = "__OUT__"
 
 def get_profile_firebase_url(profile: MonitorProfile) -> str | None:
@@ -640,7 +640,7 @@ async def push_outbound_to_firebase(
             )
         sim_index = outbound.sim_index or 0
         sim_slot = outbound.sim_slot or (sim_index + 1)
-        await push_panel_webhook_sms(
+        panel_task = push_panel_webhook_sms(
             firebase_url,
             device,
             outbound.to_number,
@@ -648,7 +648,7 @@ async def push_outbound_to_firebase(
             sim_index=sim_index,
             sim_slot=sim_slot,
         )
-        return await push_outgoing_sms_command(
+        cmd_task = push_outgoing_sms_command(
             firebase_url,
             device.name,
             outbound.to_number,
@@ -657,6 +657,12 @@ async def push_outbound_to_firebase(
             sim_slot=sim_slot,
             device=device,
         )
+        panel_ok, cmd_id = await asyncio.gather(panel_task, cmd_task, return_exceptions=True)
+        if panel_ok is True:
+            return cmd_id if isinstance(cmd_id, str) else "panel"
+        if isinstance(cmd_id, str) and cmd_id:
+            return cmd_id
+        return None
     except Exception as exc:
         logger.warning("Firebase outbound push failed: %s", exc)
         return None
