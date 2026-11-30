@@ -575,7 +575,7 @@ def _should_deliver_otp_record(
     device: Device,
     profile: MonitorProfile | None = None,
 ) -> bool:
-    """New OTP only: freeze baseline/seen, then push_id > high-water (or new panel row)."""
+    """Purane = freeze snapshot only. Baaki sab naya — har alag SMS ek baar (seen dedupe)."""
     if not _is_incoming_sms_record(record):
         return False
     sender = str(record.get("sender") or "")
@@ -596,12 +596,16 @@ def _should_deliver_otp_record(
     if _panel_row_frozen(record, device):
         return False
 
+    meta = _meta_dict(device)
+    if meta.get(HW_INIT_DONE_META) and get_frozen_panel_keys(device):
+        return True
+
     push_id = _message_push_id(record)
     if push_id is None:
-        return False
+        return bool(firebase_key and firebase_key not in baseline)
     hw = _messages_high_water(device)
     if _is_synthetic_panel_key(push_id):
-        return not _panel_row_frozen(record, device)
+        return True
     return push_id > hw
 
 
@@ -1680,7 +1684,6 @@ async def _poll_messages_otp_only(
             )
         return 0
 
-    from app.incoming_delivery_guard import try_claim_incoming_delivery
     from app.firebase_sync import forward_incoming_to_mynum
 
     deliver_list = sorted(
@@ -1696,18 +1699,6 @@ async def _poll_messages_otp_only(
         push_id = _message_push_id(record)
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
-
-        if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
-            mark_sms_keys_seen(
-                device,
-                {
-                    _record_dedup_key(record),
-                    _content_dedup_key(sender, body),
-                },
-            )
-            if push_id is not None:
-                _bump_messages_high_water(device, int(push_id))
-            continue
 
         mark_sms_keys_seen(
             device,

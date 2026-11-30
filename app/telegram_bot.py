@@ -1578,7 +1578,8 @@ async def _activate_monitoring(
     db.commit()
     db.refresh(profile)
 
-    asyncio.create_task(_background_monitoring_baseline(profile.id, device.id))
+    if ignored < 1:
+        asyncio.create_task(_background_monitoring_baseline(profile.id, device.id))
     asyncio.create_task(_prepare_monitoring_background(user_id, profile.id, device.id))
 
     from app.firebase_sync import send_polling_startup_test, send_recharge_check_sms
