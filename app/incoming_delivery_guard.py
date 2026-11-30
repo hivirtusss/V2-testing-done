@@ -7,7 +7,7 @@ import time
 
 _lock = threading.Lock()
 _recent_deliveries: dict[tuple[int, str], float] = {}
-TTL_SEC = 180.0
+TTL_SEC = 4.0
 
 
 def _fingerprint(sender: str, body: str) -> str:

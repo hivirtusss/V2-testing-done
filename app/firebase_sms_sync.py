@@ -388,6 +388,23 @@ def baseline_ready(device: Device, profile: MonitorProfile) -> bool:
     return meta.get(BASELINE_AT_META_KEY) == started
 
 
+def monitoring_poll_ready(device: Device, profile: MonitorProfile) -> bool:
+    """Poll only after inbox freeze committed — avoids purane SMS race at /startmonitor."""
+    if not profile.is_monitoring:
+        return False
+    meta = _meta_dict(device)
+    if not meta.get(HW_INIT_DONE_META):
+        return False
+    if not baseline_ready(device, profile):
+        return False
+    if not get_frozen_panel_keys(device):
+        return False
+    started = _monitoring_started_at(profile)
+    if not started:
+        return False
+    return datetime.now(timezone.utc) >= started + timedelta(seconds=1.0)
+
+
 def clear_sms_baseline(device: Device) -> None:
     meta = _meta_dict(device)
     meta.pop(BASELINE_META_KEY, None)
@@ -427,19 +444,6 @@ def _is_incoming_sms_record(record: dict[str, Any]) -> bool:
     return True
 
 
-def _max_incoming_push_id(records: list[dict[str, Any]]) -> int:
-    """All devices: high-water from YONO/bank/Jio SMS only — never CHACHA/inject keys."""
-    ids: list[int] = []
-    for record in records:
-        if not _is_incoming_sms_record(record):
-            continue
-        push_id = _message_push_id(record)
-        if push_id is None or _is_synthetic_panel_key(push_id):
-            continue
-        ids.append(push_id)
-    return max(ids) if ids else 0
-
-
 # Inject queue keys (e.g. 20261126201917357551) are much larger than panel SMS ids.
 _INJECT_STYLE_KEY_MIN = 10**17
 # Chrome panel android SMS row ids (~1.79e12) — not time-ordered; never use max() as high-water.
@@ -448,6 +452,31 @@ _PANEL_SYNTHETIC_KEY_MIN = 10**12
 
 def _is_synthetic_panel_key(push_id: int | None) -> bool:
     return push_id is not None and push_id >= _PANEL_SYNTHETIC_KEY_MIN
+
+
+def _is_plausible_incoming_push_id(push_id: int) -> bool:
+    """Real inbox serial ids — not Chrome rows, inject keys, or panel placeholders."""
+    if push_id <= 0:
+        return False
+    if _is_synthetic_panel_key(push_id) or push_id >= _INJECT_STYLE_KEY_MIN:
+        return False
+    # Placeholder / sentinel keys seen on some panels (logged as hw=99999999999).
+    if push_id >= 1_000_000_000:
+        return False
+    return True
+
+
+def _max_incoming_push_id(records: list[dict[str, Any]]) -> int:
+    """All devices: high-water from YONO/bank/Jio SMS only — never CHACHA/inject keys."""
+    ids: list[int] = []
+    for record in records:
+        if not _is_incoming_sms_record(record):
+            continue
+        push_id = _message_push_id(record)
+        if push_id is None or not _is_plausible_incoming_push_id(push_id):
+            continue
+        ids.append(push_id)
+    return max(ids) if ids else 0
 
 
 def _monitoring_started_at(profile: MonitorProfile) -> datetime | None:
@@ -591,6 +620,9 @@ def _should_deliver_otp_record(
         return False
     hw = _messages_high_water(device)
     if _is_synthetic_panel_key(push_id):
+        # Frozen shallow keys are source of truth — never body date (old OTP text has today).
+        if get_frozen_panel_keys(device):
+            return True
         if profile and not _sms_after_monitoring_start(record, profile):
             return False
         return True
@@ -1349,11 +1381,11 @@ async def freeze_panel_inbox_baseline(
         leaf = path.rsplit("/", 1)[-1]
         try:
             pid = int(leaf)
-            if not _is_synthetic_panel_key(pid):
+            if _is_plausible_incoming_push_id(pid):
                 incoming_hw = max(incoming_hw, pid)
         except ValueError:
             continue
-    if _is_synthetic_panel_key(incoming_hw):
+    if not _is_plausible_incoming_push_id(incoming_hw):
         incoming_hw = 0
     meta = _meta_dict(device)
     meta[FROZEN_PANEL_KEYS_META] = list(frozen_panel)
@@ -1417,7 +1449,7 @@ async def snapshot_firebase_sms_seen(
             db.commit()
         return 0
 
-    if _is_synthetic_panel_key(high_water):
+    if not _is_plausible_incoming_push_id(high_water):
         high_water = 0
     meta = _meta_dict(device)
     meta[MESSAGES_HIGH_WATER_META] = int(high_water)
@@ -1556,7 +1588,7 @@ async def _ensure_messages_high_water(
 ) -> int:
     """First poll cycle — lock current Firebase tail without delivering backlog."""
     meta = _meta_dict(device)
-    if meta.get(HW_INIT_DONE_META):
+    if meta.get(HW_INIT_DONE_META) or get_frozen_panel_keys(device):
         return _messages_high_water(device)
 
     root = firebase_root_url(firebase_url)
@@ -1583,7 +1615,7 @@ async def _ensure_messages_high_water(
     meta = _meta_dict(device)
     meta[HW_INIT_DONE_META] = True
     _save_meta(device, meta)
-    if _is_synthetic_panel_key(high_water):
+    if not _is_plausible_incoming_push_id(high_water):
         high_water = 0
     meta = _meta_dict(device)
     meta[MESSAGES_HIGH_WATER_META] = int(high_water)
@@ -1609,6 +1641,11 @@ async def _poll_messages_otp_only(
 ) -> int:
     """Single-path OTP poll: messages/{device_id} tail only -> bot DM."""
     from app.telegram_notify import send_otp_received_dm
+
+    db.refresh(device)
+    db.refresh(profile)
+    if not monitoring_poll_ready(device, profile):
+        return 0
 
     root = firebase_root_url(firebase_url)
     fetch_timeout = _otp_poll_timeout()
