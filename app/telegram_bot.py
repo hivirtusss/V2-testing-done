@@ -1536,6 +1536,7 @@ async def _activate_monitoring(
     db.refresh(profile)
 
     from app.firebase_sms_sync import (
+        clear_profile_inbox_freeze,
         clear_sms_baseline,
         freeze_panel_inbox_baseline,
         lock_device_firebase_messages_id,
@@ -1551,6 +1552,7 @@ async def _activate_monitoring(
     except Exception as exc:
         logger.warning("Pull ID lock at monitoring start: %s", exc)
 
+    clear_profile_inbox_freeze(profile)
     clear_sms_baseline(device)
     db.commit()
 

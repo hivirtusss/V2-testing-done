@@ -329,9 +329,10 @@ def stop_monitoring(db: Session, telegram_user_id: int) -> MonitorProfile:
         device = db.query(Device).filter(Device.id == profile.active_device_id).first()
 
     profile.is_monitoring = False
-    if device:
-        from app.firebase_sms_sync import clear_sms_baseline
+    from app.firebase_sms_sync import clear_profile_inbox_freeze, clear_sms_baseline
 
+    clear_profile_inbox_freeze(profile)
+    if device:
         clear_sms_baseline(device)
     db.commit()
     db.refresh(profile)

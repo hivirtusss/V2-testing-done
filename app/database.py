@@ -26,6 +26,7 @@ class MonitorProfile(Base):
     auto_stop_minutes: Mapped[int] = mapped_column(Integer, default=15)
     is_monitoring: Mapped[bool] = mapped_column(Boolean, default=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    inbox_frozen_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -211,6 +212,9 @@ def _migrate_existing_tables() -> None:
         if "mynum_selected" not in columns:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE monitor_profiles ADD COLUMN mynum_selected BOOLEAN DEFAULT 0"))
+        if "inbox_frozen_json" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE monitor_profiles ADD COLUMN inbox_frozen_json TEXT"))
 
     if "devices" in table_names:
         columns = {col["name"] for col in inspector.get_columns("devices")}

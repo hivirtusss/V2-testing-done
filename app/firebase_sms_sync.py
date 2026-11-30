@@ -375,6 +375,40 @@ def _save_initial_frozen_leaves(device: Device, leaves: set[str]) -> None:
     _save_meta(device, meta)
 
 
+def clear_profile_inbox_freeze(profile: MonitorProfile | None) -> None:
+    if profile is not None:
+        profile.inbox_frozen_json = None
+
+
+def get_profile_inbox_frozen(profile: MonitorProfile | None) -> set[str]:
+    if profile is None:
+        return set()
+    raw = profile.inbox_frozen_json
+    if not raw:
+        return set()
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return {str(item) for item in data}
+    except (json.JSONDecodeError, TypeError):
+        return set()
+    return set()
+
+
+def save_profile_inbox_freeze(profile: MonitorProfile, leaves: set[str], db) -> None:
+    ordered = sorted(str(leaf) for leaf in leaves if leaf)
+    profile.inbox_frozen_json = json.dumps(ordered)
+    if db is not None:
+        db.commit()
+
+
+def _session_inbox_frozen(device: Device, profile: MonitorProfile | None) -> set[str]:
+    frozen = get_profile_inbox_frozen(profile)
+    if frozen:
+        return frozen
+    return get_initial_frozen_keys(device)
+
+
 def get_initial_frozen_keys(device: Device) -> set[str]:
     """Immutable snapshot at /startmonitor — leaf ids only."""
     meta = _meta_dict(device)
@@ -392,10 +426,12 @@ def get_initial_frozen_keys(device: Device) -> set[str]:
     return set()
 
 
-def _panel_row_frozen(record: dict[str, Any], device: Device) -> bool:
-    frozen = get_initial_frozen_keys(device)
-    if not frozen:
-        frozen = get_frozen_panel_keys(device)
+def _panel_row_frozen(
+    record: dict[str, Any],
+    device: Device,
+    profile: MonitorProfile | None = None,
+) -> bool:
+    frozen = _session_inbox_frozen(device, profile)
     if not frozen:
         return False
     firebase_key = str(record.get("firebase_key") or "")
@@ -651,7 +687,7 @@ def _should_deliver_otp_record(
         return False
     if not _is_incoming_sms_record(record):
         return False
-    if _panel_row_frozen(record, device):
+    if _panel_row_frozen(record, device, profile):
         return False
     if _record_dedup_key(record) in get_seen_sms_keys(device):
         return False
@@ -1394,19 +1430,22 @@ async def freeze_panel_inbox_baseline(
     if not poll_id:
         return 0
     records = await _fetch_panel_messages_for_poll(root, poll_id, timeout)
+    frozen_leaves: set[str] = set()
     keys: set[str] = set()
     for record in records:
         keys |= _inbox_row_identities(record)
-    shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 8.0))
-    if not shallow:
-        await asyncio.sleep(0.25)
-        shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 6.0))
-    keys |= shallow
-    frozen_leaves: set[str] = set()
-    for path in shallow:
-        leaf = path.rsplit("/", 1)[-1]
-        if leaf:
-            frozen_leaves.add(leaf)
+    shallow: set[str] = set()
+    for attempt in range(3):
+        shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 10.0))
+        keys |= shallow
+        for path in shallow:
+            leaf = path.rsplit("/", 1)[-1]
+            if leaf:
+                frozen_leaves.add(leaf)
+        if shallow:
+            break
+        if attempt < 2:
+            await asyncio.sleep(0.2)
     for record in records:
         fk = str(record.get("firebase_key") or "")
         if fk:
@@ -1426,6 +1465,7 @@ async def freeze_panel_inbox_baseline(
     if not _is_plausible_incoming_push_id(incoming_hw):
         incoming_hw = 0
     _save_initial_frozen_leaves(device, frozen_leaves)
+    save_profile_inbox_freeze(profile, frozen_leaves, db)
     mark_sms_keys_seen(device, frozen_leaves)
     meta = _meta_dict(device)
     meta[HW_INIT_DONE_META] = True
@@ -1691,9 +1731,11 @@ async def _poll_messages_otp_only(
 
     db.refresh(device)
     db.refresh(profile)
+    if profile:
+        db.refresh(profile, attribute_names=["inbox_frozen_json", "started_at", "is_monitoring"])
     if not profile.is_monitoring:
         return 0
-    if _meta_dict(device).get(HW_INIT_DONE_META) and not get_initial_frozen_keys(device):
+    if _meta_dict(device).get(HW_INIT_DONE_META) and not _session_inbox_frozen(device, profile):
         logger.warning(
             "OTP poll blocked device=%s: inbox freeze not loaded (restart monitoring)",
             device.name,
@@ -1710,7 +1752,7 @@ async def _poll_messages_otp_only(
         logger.warning("OTP poll skip: no messages/{id} on panel for %s", device.name)
         return 0
 
-    if not get_initial_frozen_keys(device):
+    if not _session_inbox_frozen(device, profile):
         await _ensure_messages_high_water(profile, device, firebase_url, db)
         await _repair_inflated_high_water_mark(device, root, device_id, db)
         db.refresh(device)
@@ -1772,6 +1814,10 @@ async def _poll_messages_otp_only(
         push_id = _message_push_id(record)
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
+
+        if _panel_row_frozen(record, device, profile):
+            _mark_row_seen(device, record, db)
+            continue
 
         if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
             mark_sms_keys_seen(device, _inbox_row_identities(record))
