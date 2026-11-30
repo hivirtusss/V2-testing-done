@@ -187,17 +187,7 @@ async def _deliver_monitoring_started(
 
     if pin_id:
         await _pin_monitoring_message(bot, chat_id, pin_id)
-
-    if startup_test_sent and profile.phone_number:
-        queued_ms = max(1, inject_total_ms - 2)
-        startup_card = format_inject_startup_card(
-            STARTUP_TEST_SENDER,
-            STARTUP_TEST_MESSAGE,
-            queued_ms=queued_ms,
-            total_ms=inject_total_ms,
-            to_number=profile.phone_number,
-        )
-        await bot.send_message(chat_id=chat_id, text=startup_card, parse_mode="HTML")
+    # Startup + CHACHA status live on the pinned monitoring card — no extra SUCCESS bubble.
 
 
 async def notify_new_sms(sms: SMSMessage) -> None:
