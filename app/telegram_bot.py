@@ -1557,8 +1557,8 @@ async def _activate_monitoring(
     ignored = 0
     try:
         ignored = await asyncio.wait_for(
-            freeze_panel_inbox_baseline(profile, device, db, timeout=2.2),
-            timeout=2.5,
+            freeze_panel_inbox_baseline(profile, device, db, timeout=4.0),
+            timeout=4.5,
         )
     except Exception as exc:
         logger.warning("Inbox freeze failed: %s", exc)

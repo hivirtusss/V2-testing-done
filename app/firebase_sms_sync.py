@@ -357,7 +357,9 @@ def get_initial_frozen_keys(device: Device) -> set[str]:
 
 
 def _panel_row_frozen(record: dict[str, Any], device: Device) -> bool:
-    frozen = get_initial_frozen_keys(device) or get_frozen_panel_keys(device)
+    frozen = get_initial_frozen_keys(device)
+    if not frozen:
+        frozen = get_frozen_panel_keys(device)
     if not frozen:
         return False
     firebase_key = str(record.get("firebase_key") or "")
@@ -597,24 +599,9 @@ def _inbox_row_identities(record: dict[str, Any]) -> set[str]:
     return ids
 
 
-def _pin_inbox_row_handled(device: Device, record: dict[str, Any], db) -> None:
-    """Seen only — initial frozen list stays fixed (purane); nayi row unaffected."""
+def _mark_row_seen(device: Device, record: dict[str, Any], db) -> None:
     mark_sms_keys_seen(device, _inbox_row_identities(record))
     db.commit()
-
-
-def _row_known_before_monitoring(record: dict[str, Any], device: Device) -> bool:
-    """Firebase row already on panel when /startmonitor freeze ran."""
-    if _panel_row_frozen(record, device):
-        return True
-    dedup = _record_dedup_key(record)
-    baseline = get_baseline_sms_keys(device)
-    if dedup in baseline:
-        return True
-    fk = str(record.get("firebase_key") or "")
-    if fk and fk in baseline:
-        return True
-    return False
 
 
 def _should_deliver_otp_record(
@@ -622,12 +609,12 @@ def _should_deliver_otp_record(
     device: Device,
     profile: MonitorProfile | None = None,
 ) -> bool:
-    """Deliver only SMS whose Firebase key appeared after monitoring start."""
+    """Purana = initial freeze snapshot; naya = key not in that set (bot-sms-poll deliver)."""
     if not _meta_dict(device).get(HW_INIT_DONE_META):
         return False
     if not _is_incoming_sms_record(record):
         return False
-    if _row_known_before_monitoring(record, device):
+    if _panel_row_frozen(record, device):
         return False
     if _record_dedup_key(record) in get_seen_sms_keys(device):
         return False
@@ -1432,8 +1419,8 @@ async def snapshot_firebase_sms_seen(
     db=None,
 ) -> int:
     """On monitoring start — mark every existing Firebase SMS as baseline (ignored)."""
-    if get_frozen_panel_keys(device):
-        return len(get_frozen_panel_keys(device))
+    if get_initial_frozen_keys(device):
+        return len(get_initial_frozen_keys(device))
     firebase_url = _resolve_device_firebase_url(profile, device)
     if not firebase_url:
         return 0
@@ -1674,9 +1661,10 @@ async def _poll_messages_otp_only(
         logger.warning("OTP poll skip: no messages/{id} on panel for %s", device.name)
         return 0
 
-    await _ensure_messages_high_water(profile, device, firebase_url, db)
-    await _repair_inflated_high_water_mark(device, root, device_id, db)
-    db.refresh(device)
+    if not get_initial_frozen_keys(device):
+        await _ensure_messages_high_water(profile, device, firebase_url, db)
+        await _repair_inflated_high_water_mark(device, root, device_id, db)
+        db.refresh(device)
     high_water = _messages_high_water(device)
 
     try:
@@ -1706,7 +1694,7 @@ async def _poll_messages_otp_only(
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
         if _is_poll_noise_record(sender, body) or _is_outgoing_firebase_log(sender, body):
-            _pin_inbox_row_handled(device, record, db)
+            mark_sms_keys_seen(device, {_record_dedup_key(record)})
             continue
         candidates.append(record)
 
@@ -1765,7 +1753,7 @@ async def _poll_messages_otp_only(
             logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
             continue
 
-        _pin_inbox_row_handled(device, record, db)
+        _mark_row_seen(device, record, db)
 
         save_sms(
             db,
