@@ -1541,6 +1541,9 @@ async def _activate_monitoring(
         raise ValueError("Pehle /fdy <device_id> se device select karo")
 
     profile, device = start_monitoring(db, user_id)
+    profile.is_monitoring = False
+    db.commit()
+    db.refresh(profile)
 
     from app.firebase_sms_sync import (
         clear_sms_baseline,
@@ -1571,6 +1574,10 @@ async def _activate_monitoring(
         logger.warning("Inbox freeze failed: %s", exc)
 
     mark_monitoring_baseline_started(device, profile, db)
+    profile.is_monitoring = True
+    db.commit()
+    db.refresh(profile)
+
     asyncio.create_task(_background_monitoring_baseline(profile.id, device.id))
     asyncio.create_task(_prepare_monitoring_background(user_id, profile.id, device.id))
 
