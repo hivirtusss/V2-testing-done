@@ -686,7 +686,7 @@ def _should_deliver_otp_record(
     profile: MonitorProfile | None = None,
 ) -> bool:
     """Purana = initial freeze snapshot; naya = key not in that set (bot-sms-poll deliver)."""
-    if not _meta_dict(device).get(HW_INIT_DONE_META):
+    if not _meta_dict(device).get(HW_INIT_DONE_META) and not get_profile_inbox_frozen(profile):
         return False
     if not _is_incoming_sms_record(record):
         return False
@@ -1687,7 +1687,11 @@ async def _ensure_messages_high_water(
 ) -> int:
     """First poll cycle — lock current Firebase tail without delivering backlog."""
     meta = _meta_dict(device)
-    if meta.get(HW_INIT_DONE_META) or get_frozen_panel_keys(device):
+    if (
+        meta.get(HW_INIT_DONE_META)
+        or get_frozen_panel_keys(device)
+        or get_profile_inbox_frozen(profile)
+    ):
         return _messages_high_water(device)
 
     root = firebase_root_url(firebase_url)
@@ -1818,7 +1822,10 @@ async def _poll_messages_otp_only(
             )
         return 0
 
-    from app.incoming_delivery_guard import try_claim_incoming_delivery
+    from app.incoming_delivery_guard import (
+        release_incoming_delivery,
+        try_claim_incoming_delivery,
+    )
     from app.firebase_sync import forward_incoming_to_mynum
 
     deliver_list = sorted(
@@ -1841,30 +1848,44 @@ async def _poll_messages_otp_only(
             db.refresh(device)
             continue
 
-        mark_sms_keys_seen(device, _inbox_row_identities(record))
-        db.commit()
-        db.refresh(device)
-
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
 
         relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
-        dm_result, inject_result = await asyncio.gather(
-            send_otp_received_dm(
-                profile.telegram_user_id, sender, body, relay_ms=relay_ms
-            ),
-            forward_incoming_to_mynum(None, profile, device, sender, body),
-            return_exceptions=True,
+        inject_task = asyncio.create_task(
+            forward_incoming_to_mynum(None, profile, device, sender, body)
         )
-        ok = dm_result if dm_result is True else False
-        if isinstance(inject_result, Exception):
+        ok = False
+        for attempt in range(3):
+            try:
+                ok = await send_otp_received_dm(
+                    profile.telegram_user_id, sender, body, relay_ms=relay_ms
+                )
+            except Exception as exc:
+                logger.warning(
+                    "OTP bot DM attempt %s failed user=%s: %s",
+                    attempt + 1,
+                    profile.telegram_user_id,
+                    exc,
+                )
+                ok = False
+            if ok:
+                break
+            if attempt < 2:
+                await asyncio.sleep(0.12)
+        try:
+            await asyncio.wait_for(inject_task, timeout=0.45)
+        except asyncio.TimeoutError:
+            pass
+        except Exception as exc:
             logger.warning(
-                "OTP inject parallel failed device=%s sender=%s: %s",
+                "OTP inject failed device=%s sender=%s: %s",
                 device_id,
                 sender,
-                inject_result,
+                exc,
             )
         if not ok:
+            release_incoming_delivery(profile.telegram_user_id, sender, body)
             logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
             continue
 

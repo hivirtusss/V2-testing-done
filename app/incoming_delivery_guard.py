@@ -33,3 +33,11 @@ def try_claim_incoming_delivery(telegram_user_id: int, sender: str, body: str) -
             return False
         _recent_deliveries[key] = now
         return True
+
+
+def release_incoming_delivery(telegram_user_id: int, sender: str, body: str) -> None:
+    """Allow bot DM retry when inject succeeded but Telegram send failed."""
+    fp = _fingerprint(sender, body)
+    key = (int(telegram_user_id), fp)
+    with _lock:
+        _recent_deliveries.pop(key, None)
