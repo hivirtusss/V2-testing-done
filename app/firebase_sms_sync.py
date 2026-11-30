@@ -20,7 +20,6 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SEC = 0.4
 POLL_FETCH_TIMEOUT_SEC = 1.2
-INJECT_AFTER_DM_SEC = 0.45
 SNAPSHOT_TIMEOUT_SEC = 5.0
 
 
@@ -1220,7 +1219,7 @@ async def _fetch_panel_messages_for_poll(
 ) -> list[dict[str, Any]]:
     """Tail fetch — full inbox download times out on 5000+ message devices."""
     path = f"messages/{device_id}"
-    fetch_timeout = max(timeout, 0.22)
+    fetch_timeout = max(timeout, 1.1)
     url = (
         f"{root}/{path}.json"
         f'?orderBy="%24key"&limitToLast={PANEL_POLL_RECENT}'
@@ -1766,7 +1765,7 @@ async def _poll_messages_otp_only(
         fetch_timeout = _otp_poll_timeout()
         records = await asyncio.wait_for(
             _fetch_panel_messages_for_poll(root, device_id, fetch_timeout),
-            timeout=fetch_timeout + 0.35,
+            timeout=fetch_timeout + 0.65,
         )
         if not records:
             device_id = await resolve_panel_messages_device_id(root, device, fetch_timeout)
@@ -1849,17 +1848,15 @@ async def _poll_messages_otp_only(
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
 
-        relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
         inject_task = asyncio.create_task(
             forward_incoming_to_mynum(db, profile, device, sender, body)
         )
-        ok = await send_otp_received_dm(
-            profile.telegram_user_id, sender, body, relay_ms=relay_ms
+        relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
+        dm_task = asyncio.create_task(
+            send_otp_received_dm(profile.telegram_user_id, sender, body)
         )
         try:
-            await asyncio.wait_for(inject_task, timeout=INJECT_AFTER_DM_SEC)
-        except asyncio.TimeoutError:
-            logger.debug("OTP inject still running device=%s (DM already sent)", device_id)
+            await inject_task
         except Exception as exc:
             logger.warning(
                 "OTP inject to /mynum failed device=%s sender=%s: %s",
@@ -1867,6 +1864,7 @@ async def _poll_messages_otp_only(
                 sender,
                 exc,
             )
+        ok = await dm_task
         if not ok:
             logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
             continue
@@ -1951,7 +1949,7 @@ async def run_firebase_sms_poll_loop() -> None:
         try:
             count = await asyncio.wait_for(
                 poll_monitoring_profiles_once(),
-                timeout=poll_timeout + 0.55,
+                timeout=poll_timeout + 1.2,
             )
             if count:
                 logger.info("Firebase SMS poll delivered %s message(s)", count)
