@@ -536,32 +536,32 @@ def _should_deliver_otp_record(
     device: Device,
     profile: MonitorProfile | None = None,
 ) -> bool:
+    """New OTP only: freeze baseline/seen, then push_id > high-water (or new panel row)."""
     if not _is_incoming_sms_record(record):
-        return False
-    seen = get_seen_sms_keys(device)
-    if _record_dedup_key(record) in seen:
         return False
     sender = str(record.get("sender") or "")
     body = str(record.get("message") or "")
+    seen = get_seen_sms_keys(device)
+    if _record_dedup_key(record) in seen:
+        return False
     if _content_dedup_key(sender, body) in seen:
         return False
-    firebase_key = str(record.get("firebase_key") or "")
-    push_id = _message_push_id(record)
-    hw = _messages_high_water(device)
-
-    if profile and _is_sms_list_path(firebase_key):
-        if not _sms_after_monitoring_start(record, profile):
-            return False
-        if push_id is not None and _is_synthetic_panel_key(push_id):
-            return True
-        if push_id is not None:
-            return push_id > hw
-
-    if push_id is not None:
-        return push_id > hw
-    if profile and _is_old_for_monitoring(record, profile):
+    baseline = get_baseline_sms_keys(device)
+    if _record_dedup_key(record) in baseline:
         return False
-    return _record_dedup_key(record) not in get_baseline_sms_keys(device)
+    if _content_dedup_key(sender, body) in baseline:
+        return False
+    firebase_key = str(record.get("firebase_key") or "")
+    if firebase_key and firebase_key in baseline:
+        return False
+
+    push_id = _message_push_id(record)
+    if push_id is None:
+        return False
+    hw = _messages_high_water(device)
+    if _is_synthetic_panel_key(push_id):
+        return True
+    return push_id > hw
 
 
 def _parse_body_date(text: str) -> datetime | None:
@@ -1296,12 +1296,23 @@ async def freeze_panel_inbox_baseline(
         keys.add(_content_dedup_key(sender, body))
     shallow = await _fetch_messages_shallow_keys(root, poll_id, timeout)
     keys |= shallow
+    incoming_hw = _max_incoming_push_id(records)
+    for path in shallow:
+        leaf = path.rsplit("/", 1)[-1]
+        try:
+            pid = int(leaf)
+            if not _is_synthetic_panel_key(pid):
+                incoming_hw = max(incoming_hw, pid)
+        except ValueError:
+            continue
+    if _is_synthetic_panel_key(incoming_hw):
+        incoming_hw = 0
     if keys:
         mark_sms_keys_seen(device, keys)
         meta = _meta_dict(device)
         meta[BASELINE_META_KEY] = list(keys)
         meta[HW_INIT_DONE_META] = True
-        meta[MESSAGES_HIGH_WATER_META] = 0
+        meta[MESSAGES_HIGH_WATER_META] = int(incoming_hw)
         if profile.started_at:
             meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
         _save_meta(device, meta)
@@ -1640,12 +1651,7 @@ async def _poll_messages_otp_only(
         )
         relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
         dm_task = asyncio.create_task(
-            send_otp_received_dm(
-                profile.telegram_user_id,
-                sender,
-                body,
-                relay_ms=relay_ms,
-            )
+            send_otp_received_dm(profile.telegram_user_id, sender, body)
         )
         try:
             await inject_task
