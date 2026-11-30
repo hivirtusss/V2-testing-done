@@ -368,9 +368,7 @@ def monitoring_poll_ready(device: Device, profile: MonitorProfile) -> bool:
     if not profile.is_monitoring:
         return False
     meta = _meta_dict(device)
-    if not meta.get(HW_INIT_DONE_META):
-        return False
-    return baseline_ready(device, profile)
+    return bool(meta.get(HW_INIT_DONE_META))
 
 
 def _set_baseline_sms_keys(device: Device, keys: set[str], started_at: datetime | None) -> None:
@@ -575,38 +573,30 @@ def _should_deliver_otp_record(
     device: Device,
     profile: MonitorProfile | None = None,
 ) -> bool:
-    """Purane = freeze snapshot only. Baaki sab naya — har alag SMS ek baar (seen dedupe)."""
+    """Purana = frozen Firebase row; naya = not frozen + not already delivered (seen)."""
     if not _is_incoming_sms_record(record):
         return False
-    sender = str(record.get("sender") or "")
-    body = str(record.get("message") or "")
-    seen = get_seen_sms_keys(device)
-    if _record_dedup_key(record) in seen:
-        return False
-    if _content_dedup_key(sender, body) in seen:
-        return False
-    baseline = get_baseline_sms_keys(device)
-    if _record_dedup_key(record) in baseline:
-        return False
-    if _content_dedup_key(sender, body) in baseline:
-        return False
-    firebase_key = str(record.get("firebase_key") or "")
-    if firebase_key and firebase_key in baseline:
+    if _record_dedup_key(record) in get_seen_sms_keys(device):
         return False
     if _panel_row_frozen(record, device):
         return False
+    firebase_key = str(record.get("firebase_key") or "")
+    baseline = get_baseline_sms_keys(device)
+    if firebase_key and firebase_key in baseline:
+        return False
+    if _record_dedup_key(record) in baseline:
+        return False
 
     meta = _meta_dict(device)
-    if meta.get(HW_INIT_DONE_META) and get_frozen_panel_keys(device):
+    if meta.get(HW_INIT_DONE_META):
         return True
 
     push_id = _message_push_id(record)
     if push_id is None:
-        return bool(firebase_key and firebase_key not in baseline)
-    hw = _messages_high_water(device)
+        return bool(firebase_key)
     if _is_synthetic_panel_key(push_id):
         return True
-    return push_id > hw
+    return push_id > _messages_high_water(device)
 
 
 def _parse_body_date(text: str) -> datetime | None:
@@ -1116,21 +1106,25 @@ async def _fetch_panel_messages_for_poll(
     device_id: str,
     timeout: float,
 ) -> list[dict[str, Any]]:
-    """Full messages/{id} fetch — limitToLast misses OTP when keys are out of order."""
+    """Tail fetch only — full messages/{id}.json times out on large inboxes."""
     path = f"messages/{device_id}"
-    url = f"{root}/{path}.json"
+    fetch_timeout = max(timeout, 1.1)
+    url = (
+        f"{root}/{path}.json"
+        f'?orderBy=%22%24key%22&limitToLast={PANEL_POLL_RECENT}'
+    )
     try:
-        data = await _fetch_json(url, timeout=timeout)
+        data = await _fetch_json(url, timeout=fetch_timeout)
     except httpx.HTTPError as exc:
-        logger.warning("Panel SMS full fetch failed %s: %s", path, exc)
+        logger.warning("Panel SMS tail fetch failed %s: %s", path, exc)
+        return []
+    if not isinstance(data, dict) or not data:
         return []
     records = _extract_sms_records(path, data)
     if not records:
         return []
     records.sort(key=_record_sort_key)
-    if len(records) > PANEL_POLL_RECENT:
-        records = records[-PANEL_POLL_RECENT:]
-    return records
+    return records[-PANEL_POLL_RECENT:]
 
 
 def _poll_firebase_url(profile: MonitorProfile, device: Device) -> str | None:
@@ -1332,13 +1326,10 @@ async def freeze_panel_inbox_baseline(
         poll_id = _save_messages_poll_id(device, poll_id, db)
     if not poll_id:
         return 0
-    records = await _fetch_panel_messages_for_poll(root, poll_id, timeout)
+    records = await _fetch_path_records(root, f"messages/{poll_id}", timeout)
     keys: set[str] = set()
     for record in records:
-        sender = str(record.get("sender") or "")
-        body = str(record.get("message") or "")
         keys.add(_record_dedup_key(record))
-        keys.add(_content_dedup_key(sender, body))
     shallow = await _fetch_messages_shallow_keys(root, poll_id, timeout)
     keys |= shallow
     frozen_panel: set[str] = set(shallow)
@@ -1648,8 +1639,14 @@ async def _poll_messages_otp_only(
             device_id = _save_messages_poll_id(device, device_id, db)
             if device_id:
                 records = await _fetch_panel_messages_for_poll(root, device_id, fetch_timeout)
-    except (asyncio.TimeoutError, httpx.HTTPError, Exception) as exc:
-        logger.warning("OTP poll failed device=%s: %s", device_id, exc)
+    except asyncio.TimeoutError:
+        logger.warning("OTP poll timed out device=%s", device_id)
+        return 0
+    except httpx.HTTPError as exc:
+        logger.warning("OTP poll HTTP failed device=%s: %s", device_id, exc)
+        return 0
+    except Exception as exc:
+        logger.warning("OTP poll failed device=%s: %r", device_id, exc)
         return 0
 
     if not records:
@@ -1664,10 +1661,7 @@ async def _poll_messages_otp_only(
             if _panel_row_frozen(record, device) or _record_dedup_key(record) in get_baseline_sms_keys(
                 device
             ):
-                mark_sms_keys_seen(
-                    device,
-                    {_record_dedup_key(record), _content_dedup_key(sender, body)},
-                )
+                mark_sms_keys_seen(device, {_record_dedup_key(record)})
             continue
         push_id = _message_push_id(record)
         if _is_poll_noise_record(sender, body) or _is_outgoing_firebase_log(sender, body):
@@ -1700,10 +1694,7 @@ async def _poll_messages_otp_only(
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
 
-        mark_sms_keys_seen(
-            device,
-            {_record_dedup_key(record), _content_dedup_key(sender, body)},
-        )
+        mark_sms_keys_seen(device, {_record_dedup_key(record)})
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
         db.commit()
