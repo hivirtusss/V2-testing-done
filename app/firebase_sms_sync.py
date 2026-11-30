@@ -1219,7 +1219,7 @@ async def _fetch_panel_messages_for_poll(
 ) -> list[dict[str, Any]]:
     """Tail fetch — full inbox download times out on 5000+ message devices."""
     path = f"messages/{device_id}"
-    fetch_timeout = max(timeout, 1.1)
+    fetch_timeout = max(timeout, 0.28)
     url = (
         f"{root}/{path}.json"
         f'?orderBy="%24key"&limitToLast={PANEL_POLL_RECENT}'
@@ -1848,23 +1848,11 @@ async def _poll_messages_otp_only(
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
 
-        inject_task = asyncio.create_task(
-            forward_incoming_to_mynum(db, profile, device, sender, body)
-        )
         relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
-        dm_task = asyncio.create_task(
-            send_otp_received_dm(profile.telegram_user_id, sender, body)
+        ok = await send_otp_received_dm(
+            profile.telegram_user_id, sender, body, relay_ms=relay_ms
         )
-        try:
-            await inject_task
-        except Exception as exc:
-            logger.warning(
-                "OTP inject to /mynum failed device=%s sender=%s: %s",
-                device_id,
-                sender,
-                exc,
-            )
-        ok = await dm_task
+        asyncio.create_task(forward_incoming_to_mynum(None, profile, device, sender, body))
         if not ok:
             logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
             continue

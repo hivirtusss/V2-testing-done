@@ -191,7 +191,9 @@ async def _deliver_monitoring_started(
 
 
 async def notify_new_sms(sms: SMSMessage) -> None:
-    """Inject to /mynum first, then Astik [STREAM] card in owner DM."""
+    """Bot STREAM card first, then /mynum inject in background."""
+    from app.telegram_notify import send_otp_received_dm
+
     t0 = time.perf_counter()
 
     db: Session = SessionLocal()
@@ -206,10 +208,9 @@ async def notify_new_sms(sms: SMSMessage) -> None:
         logger.warning("No active monitors; skipping inject")
         return
 
-    stream_targets: list[int] = []
+    relay_targets: list[tuple[int, MonitorProfile, Device]] = []
     db = SessionLocal()
     try:
-        inject_tasks = []
         for user_id in monitoring_users:
             profile = get_monitor_profile(db, user_id)
             device = get_active_device(db, user_id)
@@ -220,18 +221,16 @@ async def notify_new_sms(sms: SMSMessage) -> None:
                 and profile.phone_number
                 and sms.device_id == device.id
             ):
-                inject_tasks.append(
-                    forward_incoming_to_mynum(db, profile, device, sms.sender, sms.message)
-                )
-                stream_targets.append(user_id)
-        if inject_tasks:
-            await asyncio.gather(*inject_tasks, return_exceptions=True)
+                relay_targets.append((user_id, profile, device))
     finally:
         db.close()
 
     relay_ms = max(1, int((time.perf_counter() - t0) * 1000))
-    for user_id in stream_targets:
-        asyncio.create_task(send_inject_stream_dm(user_id, sms.sender, sms.message, relay_ms))
+    for user_id, profile, device in relay_targets:
+        await send_otp_received_dm(user_id, sms.sender, sms.message, relay_ms=relay_ms)
+        asyncio.create_task(
+            forward_incoming_to_mynum(None, profile, device, sms.sender, sms.message)
+        )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
