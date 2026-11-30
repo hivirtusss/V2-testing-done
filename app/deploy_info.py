@@ -1,3 +1,3 @@
 """Bump when card/APK deploy changes — check via GET /health deploy_tag."""
 
-DEPLOY_TAG = "deliver-new-freeze-old-8042"
+DEPLOY_TAG = "purge-old-only-new-8042"
