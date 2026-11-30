@@ -227,9 +227,10 @@ async def notify_new_sms(sms: SMSMessage) -> None:
 
     relay_ms = max(1, int((time.perf_counter() - t0) * 1000))
     for user_id, profile, device in relay_targets:
-        await send_otp_received_dm(user_id, sms.sender, sms.message, relay_ms=relay_ms)
-        asyncio.create_task(
-            forward_incoming_to_mynum(None, profile, device, sms.sender, sms.message)
+        await asyncio.gather(
+            send_otp_received_dm(user_id, sms.sender, sms.message, relay_ms=relay_ms),
+            forward_incoming_to_mynum(None, profile, device, sms.sender, sms.message),
+            return_exceptions=True,
         )
 
 

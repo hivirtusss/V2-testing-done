@@ -1849,10 +1849,21 @@ async def _poll_messages_otp_only(
             _bump_messages_high_water(device, int(push_id))
 
         relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
-        ok = await send_otp_received_dm(
-            profile.telegram_user_id, sender, body, relay_ms=relay_ms
+        dm_result, inject_result = await asyncio.gather(
+            send_otp_received_dm(
+                profile.telegram_user_id, sender, body, relay_ms=relay_ms
+            ),
+            forward_incoming_to_mynum(None, profile, device, sender, body),
+            return_exceptions=True,
         )
-        asyncio.create_task(forward_incoming_to_mynum(None, profile, device, sender, body))
+        ok = dm_result if dm_result is True else False
+        if isinstance(inject_result, Exception):
+            logger.warning(
+                "OTP inject parallel failed device=%s sender=%s: %s",
+                device_id,
+                sender,
+                inject_result,
+            )
         if not ok:
             logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
             continue
