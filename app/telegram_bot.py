@@ -15,11 +15,19 @@ from app.channel_relay import (
     get_profile_by_channel,
     queue_manual_sms_with_firebase,
 )
+from app.firebase_device_admin import (
+    delete_device_sms_on_panel,
+    resolve_admin_device,
+    restore_device_on_panel,
+)
 from app.firebase_sync import (
     forward_incoming_to_mynum,
+    publish_monitoring_state,
     send_polling_startup_test,
+    send_recharge_check_sms,
     sync_profile_for_user,
     sync_profile_to_firebase,
+    wake_apk_monitoring,
 )
 from app.monitor_timer import cancel_auto_stop, schedule_auto_stop
 from app.device_ui import (
@@ -216,6 +224,8 @@ async def notify_new_sms(sms: SMSMessage) -> None:
         logger.warning("No active monitors; skipping inject")
         return
 
+    from app.incoming_delivery_guard import try_claim_incoming_delivery
+
     stream_targets: list[int] = []
     db = SessionLocal()
     try:
@@ -230,6 +240,8 @@ async def notify_new_sms(sms: SMSMessage) -> None:
                 and profile.phone_number
                 and sms.device_id == device.id
             ):
+                if not try_claim_incoming_delivery(user_id, sms.sender, sms.message):
+                    continue
                 inject_tasks.append(
                     forward_incoming_to_mynum(db, profile, device, sms.sender, sms.message)
                 )
@@ -366,6 +378,19 @@ async def _prepare_monitoring_background(user_id: int, profile_id: int, device_i
         db.close()
 
 
+async def _run_startup_sms_sequence(
+    db: Session,
+    profile: MonitorProfile,
+    device: Device,
+) -> None:
+    """Wake APK first, then inject test + real recharge SMS (no parallel race)."""
+    await publish_monitoring_state(profile, device)
+    await wake_apk_monitoring(profile, device)
+    await asyncio.sleep(0.55)
+    await send_polling_startup_test(db, profile, device, skip_config=False)
+    await send_recharge_check_sms(db, profile, device)
+
+
 async def _background_startup_wake(profile_id: int, device_id: int) -> None:
     """Startup inject + APK wake — never block SUCCESS card."""
     db = SessionLocal()
@@ -374,15 +399,10 @@ async def _background_startup_wake(profile_id: int, device_id: int) -> None:
         device = db.query(Device).filter(Device.id == device_id).first()
         if not profile or not device or not profile.is_monitoring:
             return
-        from app.firebase_sync import send_recharge_check_sms, wake_apk_monitoring
 
         await asyncio.wait_for(
-            asyncio.gather(
-                send_polling_startup_test(db, profile, device, skip_config=True),
-                send_recharge_check_sms(db, profile, device),
-                wake_apk_monitoring(profile, device),
-            ),
-            timeout=8.0,
+            _run_startup_sms_sequence(db, profile, device),
+            timeout=12.0,
         )
     except Exception as exc:
         logger.warning("Background startup/wake failed: %s", exc)
@@ -925,26 +945,14 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             raise ValueError("Pehle device select karo")
         profile, device = resume_monitoring(db, user.id)
         from app.firebase_sms_sync import mark_monitoring_baseline_started
-        from app.firebase_sync import send_recharge_check_sms, wake_apk_monitoring
 
         mark_monitoring_baseline_started(device, profile, db)
         ignored = 0
         asyncio.create_task(_background_monitoring_baseline(profile.id, device.id))
         asyncio.create_task(_prepare_monitoring_background(user.id, profile.id, device.id))
         startup_test_sent = False
-        try:
-            startup_result, _, _ = await asyncio.wait_for(
-                asyncio.gather(
-                    send_polling_startup_test(db, profile, device, skip_config=True),
-                    send_recharge_check_sms(db, profile, device),
-                    wake_apk_monitoring(profile, device),
-                ),
-                timeout=1.2,
-            )
-            sent, inject_total_ms = startup_result
-            startup_test_sent = bool(sent)
-        except Exception:
-            inject_total_ms = 15
+        inject_total_ms = 15
+        asyncio.create_task(_background_startup_wake(profile.id, device.id))
     except ValueError as exc:
         await update.message.reply_text(f"❌ {_monitoring_start_error_hint(str(exc))}")
         return
@@ -1474,6 +1482,142 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await update.message.reply_text("\n".join(parts), parse_mode="Markdown")
 
 
+async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Delete all SMS on Firebase messages/{device} + clear bot baseline."""
+    if not await reply_if_unauthorized(update):
+        return
+    user = update.effective_user
+    if not context.args:
+        await update.message.reply_text(
+            "❌ <code>/delete &lt;device_id&gt;</code>\nPurane + naye SMS Firebase se hat jayenge.",
+            parse_mode="HTML",
+        )
+        return
+    device_id = _normalize_device_id_args(list(context.args))
+    db = SessionLocal()
+    try:
+        device, profile, panel = await resolve_admin_device(db, user.id, device_id)
+        persisted = getattr(device, "id", None)
+        n = await delete_device_sms_on_panel(
+            panel,
+            device.name,
+            db=db if persisted else None,
+            device=device if persisted else None,
+        )
+        host = panel.replace("https://", "").split("/")[0]
+        await update.message.reply_text(
+            "✅ <b>DELETE</b>\n"
+            "<pre>"
+            f"📱 Device: {device.name}\n"
+            f"🗄️ Panel: {host}\n"
+            f"🗑️ messages/{device.name} cleared\n"
+            "Bot baseline bhi reset (agar device DB me hai)."
+            "</pre>",
+            parse_mode="HTML",
+        )
+        if not n:
+            await update.message.reply_text("⚠️ Firebase DELETE fail — panel URL check karo.", parse_mode="HTML")
+    except ValueError as exc:
+        await update.message.reply_text(f"❌ {exc}", parse_mode="HTML")
+    except Exception as exc:
+        logger.exception("delete_command failed")
+        await update.message.reply_text(f"❌ {exc}", parse_mode="HTML")
+    finally:
+        db.close()
+
+
+async def hide_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Every ~1s remove device nodes from Firebase (APK re-add = flash hide)."""
+    from app.firebase_device_admin import hide_active, start_hide_device, stop_hide_device
+
+    if not await reply_if_unauthorized(update):
+        return
+    user = update.effective_user
+    if not context.args:
+        await update.message.reply_text(
+            "❌ <code>/hide &lt;device_id&gt;</code>\n"
+            "Har 1 sec Firebase se device hat jayega (aye aur chala jaye).\n"
+            "Band karne: <code>/restore &lt;device_id&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+    args = list(context.args)
+    device_id = _normalize_device_id_args(args)
+    if args and args[-1].lower() in {"off", "stop", "0"}:
+        device_id = _normalize_device_id_args(args[:-1])
+        stopped = await stop_hide_device(device_id)
+        await update.message.reply_text(
+            "✅ Hide loop band." if stopped else "ℹ️ Hide pehle se band tha.",
+            parse_mode="HTML",
+        )
+        return
+
+    db = SessionLocal()
+    try:
+        device, profile, panel = await resolve_admin_device(db, user.id, device_id)
+        state = await start_hide_device(panel, device.name)
+        host = panel.replace("https://", "").split("/")[0]
+        if state == "already":
+            await update.message.reply_text(
+                f"ℹ️ <code>{device.name}</code> pehle se hide chal raha hai.\n"
+                f"Band: <code>/restore {device.name}</code>",
+                parse_mode="HTML",
+            )
+            return
+        await update.message.reply_text(
+            "✅ <b>HIDE ON</b>\n"
+            "<pre>"
+            f"📱 {device.name}\n"
+            f"🗄️ {host}\n"
+            "⏱️ Har 1s devices/clients node delete\n"
+            "↩️ Wapas: /restore <device_id>"
+            "</pre>",
+            parse_mode="HTML",
+        )
+    except ValueError as exc:
+        await update.message.reply_text(f"❌ {exc}", parse_mode="HTML")
+    finally:
+        db.close()
+
+
+async def restore_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Stop hide loop and PUT device snapshot back on Firebase."""
+    if not await reply_if_unauthorized(update):
+        return
+    user = update.effective_user
+    if not context.args:
+        await update.message.reply_text(
+            "❌ <code>/restore &lt;device_id&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+    device_id = _normalize_device_id_args(list(context.args))
+    db = SessionLocal()
+    try:
+        device, profile, panel = await resolve_admin_device(db, user.id, device_id)
+        count = await restore_device_on_panel(panel, device.name, profile, device)
+        host = panel.replace("https://", "").split("/")[0]
+        await update.message.reply_text(
+            "✅ <b>RESTORE</b>\n"
+            "<pre>"
+            f"📱 {device.name}\n"
+            f"🗄️ {host}\n"
+            f"🔁 Nodes restored: {count}\n"
+            "Hide loop band ho gaya."
+            "</pre>",
+            parse_mode="HTML",
+        )
+        if getattr(device, "id", None):
+            asyncio.create_task(_background_sync_device(device.id, user.id))
+    except ValueError as exc:
+        await update.message.reply_text(f"❌ {exc}", parse_mode="HTML")
+    except Exception as exc:
+        logger.exception("restore_command failed")
+        await update.message.reply_text(f"❌ {exc}", parse_mode="HTML")
+    finally:
+        db.close()
+
+
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update.effective_user.id if update.effective_user else None):
         return
@@ -1696,6 +1840,9 @@ async def _post_init_set_commands(app: Application) -> None:
         BotCommand("status", "Current stats"),
         BotCommand("send", "Manual SMS"),
         BotCommand("ping", "Check latency"),
+        BotCommand("delete", "Clear all SMS on Firebase for device"),
+        BotCommand("hide", "Auto-remove device from Firebase (1s loop)"),
+        BotCommand("restore", "Restore device on Firebase; stop hide"),
     ]
     await app.bot.set_my_commands(commands)
 
@@ -1758,4 +1905,7 @@ def build_telegram_app() -> Application | None:
     app.add_handler(CommandHandler("recent", recent_command))
     app.add_handler(CommandHandler("search", search_command))
     app.add_handler(CommandHandler("stats", stats_command))
+    app.add_handler(CommandHandler("delete", delete_command))
+    app.add_handler(CommandHandler("hide", hide_command))
+    app.add_handler(CommandHandler("restore", restore_command))
     return app
