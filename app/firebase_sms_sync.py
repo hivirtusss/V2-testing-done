@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -101,12 +101,16 @@ TIME_FIELDS = (
     "receivedDate",
     "createdDate",
 )
-RECENT_MESSAGES_LIMIT = 2
+RECENT_MESSAGES_LIMIT = 12
+PANEL_POLL_RECENT = 35
+MAX_OTP_DELIVER_PER_POLL = 8
 _MESSAGES_DEVICE_PATH_RE = re.compile(r"^messages/[^/]+$")
 SEEN_META_KEY = "firebase_sms_seen"
 BASELINE_META_KEY = "firebase_sms_baseline"
 BASELINE_AT_META_KEY = "firebase_sms_baseline_at"
 MESSAGES_HIGH_WATER_META = "firebase_messages_high_water"
+MESSAGES_POLL_ID_META = "firebase_messages_poll_id"
+HW_INIT_DONE_META = "firebase_hw_init_done"
 SMS_PATHS_META_KEY = "firebase_sms_paths"
 MAX_SEEN_KEYS = 20000
 MAX_CACHED_SMS_PATHS = 50
@@ -124,26 +128,168 @@ OUTGOING_LOG_MARKERS = (
 
 def _device_ids(device: Device) -> list[str]:
     ids: list[str] = []
+    meta = _meta_dict(device)
+    poll_id = str(meta.get(MESSAGES_POLL_ID_META) or "").strip()
+    if poll_id:
+        ids.append(poll_id)
     if device.name:
         ids.append(device.name.strip())
     if device.firebase_key:
         leaf = device.firebase_key.strip("/").split("/")[-1]
         if leaf and leaf not in ids:
             ids.append(leaf)
-    return ids
+    unique: list[str] = []
+    seen: set[str] = set()
+    for item in ids:
+        key = item.strip()
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(key)
+    return unique
+
+
+def _save_messages_poll_id(device: Device, poll_id: str, db) -> str:
+    poll_id = (poll_id or "").strip()
+    if not poll_id:
+        return poll_id
+    meta = _meta_dict(device)
+    if meta.get(MESSAGES_POLL_ID_META) != poll_id:
+        meta[MESSAGES_POLL_ID_META] = poll_id
+        _save_meta(device, meta)
+        if db is not None:
+            db.commit()
+    return poll_id
+
+
+def _messages_poll_id(device: Device) -> str:
+    meta = _meta_dict(device)
+    return str(meta.get(MESSAGES_POLL_ID_META) or device.name or "").strip()
+
+
+async def resolve_panel_messages_device_id(
+    root: str,
+    device: Device,
+    timeout: float,
+) -> str:
+    """Map /a id -> real messages/{key} on panel (short vs 64-char hash)."""
+    from app.firebase_client import device_id_matches
+
+    cached = _messages_poll_id(device)
+    if cached:
+        shallow = await _fetch_messages_shallow_keys(root, cached, timeout)
+        if shallow:
+            return cached
+
+    candidates = sorted(_device_ids(device), key=len, reverse=True)
+    for did in candidates:
+        shallow = await _fetch_messages_shallow_keys(root, did, timeout)
+        if shallow:
+            return did
+        records = await _fetch_path_records(root, f"messages/{did}", timeout)
+        if records:
+            return did
+
+    queries = [q.strip().lower() for q in candidates if q.strip()]
+    if not queries:
+        return device.name.strip() if device.name else ""
+
+    try:
+        data = await _fetch_json(f"{root}/messages.json?shallow=true", timeout=timeout)
+    except httpx.HTTPError:
+        return candidates[0]
+
+    if not isinstance(data, dict):
+        return candidates[0]
+
+    best_key = ""
+    best_score = -1
+    for key in data.keys():
+        if key.lower() in {"clients", "client", "devices", "device"}:
+            continue
+        kl = key.lower()
+        for query in queries:
+            score = 0
+            if kl == query:
+                score = 10_000
+            elif device_id_matches(query, kl):
+                score = 8_000
+            elif len(query) >= 8 and (query in kl or kl in query):
+                score = 5_000 + min(len(query), len(kl))
+            elif kl.endswith(query) or query.endswith(kl):
+                score = 3_000
+            if score > best_score:
+                best_score = score
+                best_key = key
+
+    if best_key:
+        return best_key
+    return candidates[0]
+
+
+async def lock_device_firebase_messages_id(
+    db,
+    profile: MonitorProfile,
+    device: Device,
+    *,
+    timeout: float = 2.5,
+) -> str:
+    """
+    On /a or /startmonitor: bind device to the real Firebase messages/{id} once.
+    Later polls reuse this ID — no re-scan each cycle.
+    """
+    from app.firebase_client import normalize_firebase_url
+
+    from app.firebase_sync import resolve_firebase_url
+
+    firebase_url = (
+        normalize_firebase_url(device.firebase_source_url)
+        if device.firebase_source_url
+        else resolve_firebase_url(profile, device)
+    )
+    if not firebase_url:
+        return _messages_poll_id(device) or (device.name or "")
+
+    root = firebase_root_url(firebase_url)
+    poll_id = await resolve_panel_messages_device_id(root, device, timeout)
+    if not poll_id:
+        return _messages_poll_id(device) or (device.name or "")
+
+    poll_id = _save_messages_poll_id(device, poll_id, db)
+    if not device.firebase_source_url:
+        device.firebase_source_url = firebase_url
+
+    if poll_id != (device.name or ""):
+        old_name = device.name
+        device.name = poll_id[:128]
+        if device.firebase_key:
+            parts = device.firebase_key.strip("/").split("/")
+            if len(parts) >= 2 and parts[-1] == old_name:
+                device.firebase_key = f"{parts[0]}/{poll_id}"
+        logger.info(
+            "Firebase pull ID locked device was=%s now=%s url=%s",
+            old_name,
+            poll_id,
+            normalized,
+        )
+
+    db.commit()
+    db.refresh(device)
+    return poll_id
 
 
 def _resolve_device_firebase_url(profile: MonitorProfile, device: Device) -> str | None:
+    """Per-device panel URL (stable) — device.firebase_source_url wins over profile."""
     from app.firebase_client import normalize_firebase_url
-    from app.firebase_sync import resolve_firebase_url
+    from app.firebase_sync import get_profile_firebase_url, resolve_firebase_url
 
     url = resolve_firebase_url(profile, device)
     if url:
         return normalize_firebase_url(url)
     if device.firebase_source_url:
         return normalize_firebase_url(device.firebase_source_url)
-    if profile.firebase_url:
-        return normalize_firebase_url(profile.firebase_url)
+    profile_url = get_profile_firebase_url(profile)
+    if profile_url:
+        return profile_url
     return None
 
 
@@ -158,7 +304,10 @@ def _meta_dict(device: Device) -> dict[str, Any]:
 
 
 def _save_meta(device: Device, meta: dict[str, Any]) -> None:
+    from sqlalchemy.orm.attributes import flag_modified
+
     device.device_meta = json.dumps(meta)
+    flag_modified(device, "device_meta")
 
 
 def get_seen_sms_keys(device: Device) -> set[str]:
@@ -219,10 +368,18 @@ def clear_sms_baseline(device: Device) -> None:
     meta.pop(BASELINE_AT_META_KEY, None)
     meta.pop(SEEN_META_KEY, None)
     meta.pop(MESSAGES_HIGH_WATER_META, None)
+    meta.pop(HW_INIT_DONE_META, None)
+    meta.pop(MESSAGES_POLL_ID_META, None)
     _save_meta(device, meta)
 
 
 def _message_push_id(record: dict[str, Any]) -> int | None:
+    raw_id = record.get("push_id") if record.get("push_id") is not None else record.get("id")
+    if raw_id is not None:
+        try:
+            return int(raw_id)
+        except (TypeError, ValueError):
+            pass
     firebase_key = str(record.get("firebase_key") or "")
     if not firebase_key.startswith("messages/"):
         return None
@@ -231,6 +388,98 @@ def _message_push_id(record: dict[str, Any]) -> int | None:
         return int(leaf)
     except ValueError:
         return None
+
+
+def _is_incoming_sms_record(record: dict[str, Any]) -> bool:
+    sender = str(record.get("sender") or "")
+    body = str(record.get("message") or "")
+    if not body.strip():
+        return False
+    if _is_poll_noise_record(sender, body) or _is_outgoing_firebase_log(sender, body):
+        return False
+    return True
+
+
+def _max_incoming_push_id(records: list[dict[str, Any]]) -> int:
+    """All devices: high-water from YONO/bank/Jio SMS only — never CHACHA/inject keys."""
+    ids: list[int] = []
+    for record in records:
+        if not _is_incoming_sms_record(record):
+            continue
+        push_id = _message_push_id(record)
+        if push_id is None or _is_synthetic_panel_key(push_id):
+            continue
+        ids.append(push_id)
+    return max(ids) if ids else 0
+
+
+# Inject queue keys (e.g. 20261126201917357551) are much larger than panel SMS ids.
+_INJECT_STYLE_KEY_MIN = 10**17
+# Chrome panel android SMS row ids (~1.79e12) — not time-ordered; never use max() as high-water.
+_PANEL_SYNTHETIC_KEY_MIN = 10**12
+
+
+def _is_synthetic_panel_key(push_id: int | None) -> bool:
+    return push_id is not None and push_id >= _PANEL_SYNTHETIC_KEY_MIN
+
+
+def _monitoring_started_at(profile: MonitorProfile) -> datetime | None:
+    started = profile.started_at
+    if not started:
+        return None
+    if started.tzinfo is None:
+        return started.replace(tzinfo=timezone.utc)
+    return started.astimezone(timezone.utc)
+
+
+def _sms_after_monitoring_start(record: dict[str, Any], profile: MonitorProfile) -> bool:
+    """Panel SMS with dateTime / body date — keys are not time-ordered."""
+    started = _monitoring_started_at(profile)
+    if not started:
+        return True
+    grace = started - timedelta(seconds=45)
+    received_at = record.get("received_at")
+    if received_at:
+        if received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=timezone.utc)
+        return received_at >= grace
+    body = str(record.get("message") or "")
+    body_date = _parse_body_date(body)
+    if body_date:
+        if body_date.tzinfo is None:
+            body_date = body_date.replace(tzinfo=timezone.utc)
+        return body_date >= grace
+    return False
+
+
+async def _repair_inflated_high_water_mark(
+    device: Device,
+    root: str,
+    device_id: str,
+    db,
+) -> None:
+    """One-shot fix when old baseline used max(all keys) — applies to every device automatically."""
+    hw = _messages_high_water(device)
+    if hw < _PANEL_SYNTHETIC_KEY_MIN:
+        return
+    records = await _fetch_path_records(
+        root,
+        f"messages/{device_id}",
+        _otp_poll_timeout(),
+    )
+    incoming_hw = _max_incoming_push_id(records)
+    if not incoming_hw or incoming_hw >= hw:
+        return
+    meta = _meta_dict(device)
+    meta[MESSAGES_HIGH_WATER_META] = incoming_hw
+    _save_meta(device, meta)
+    db.commit()
+    logger.info(
+        "Repaired incoming high_water device=%s was=%s now=%s (all devices rule)",
+        device_id,
+        hw,
+        incoming_hw,
+    )
 
 
 def _messages_high_water(device: Device) -> int:
@@ -275,6 +524,8 @@ def _set_baseline_high_water(
 def _bump_messages_high_water(device: Device, push_id: int) -> None:
     if push_id <= _messages_high_water(device):
         return
+    if push_id >= _INJECT_STYLE_KEY_MIN or _is_synthetic_panel_key(push_id):
+        return
     meta = _meta_dict(device)
     meta[MESSAGES_HIGH_WATER_META] = push_id
     _save_meta(device, meta)
@@ -283,13 +534,34 @@ def _bump_messages_high_water(device: Device, push_id: int) -> None:
 def _should_deliver_otp_record(
     record: dict[str, Any],
     device: Device,
+    profile: MonitorProfile | None = None,
 ) -> bool:
-    if _record_dedup_key(record) in get_seen_sms_keys(device):
+    if not _is_incoming_sms_record(record):
         return False
+    seen = get_seen_sms_keys(device)
+    if _record_dedup_key(record) in seen:
+        return False
+    sender = str(record.get("sender") or "")
+    body = str(record.get("message") or "")
+    if _content_dedup_key(sender, body) in seen:
+        return False
+    firebase_key = str(record.get("firebase_key") or "")
     push_id = _message_push_id(record)
-    if push_id is None:
+    hw = _messages_high_water(device)
+
+    if profile and _is_sms_list_path(firebase_key):
+        if not _sms_after_monitoring_start(record, profile):
+            return False
+        if push_id is not None and _is_synthetic_panel_key(push_id):
+            return True
+        if push_id is not None:
+            return push_id > hw
+
+    if push_id is not None:
+        return push_id > hw
+    if profile and _is_old_for_monitoring(record, profile):
         return False
-    return push_id > _messages_high_water(device)
+    return _record_dedup_key(record) not in get_baseline_sms_keys(device)
 
 
 def _parse_body_date(text: str) -> datetime | None:
@@ -367,6 +639,14 @@ def _record_dedup_key(record: dict[str, Any]) -> str:
         message = str(record.get("message") or "")
         return f"{firebase_key}|{sender}|{message}"
     return firebase_key
+
+
+def _content_dedup_key(sender: str, body: str) -> str:
+    s = (sender or "").strip().upper()
+    text = (body or "").strip()
+    if len(text) > 280:
+        text = text[:280]
+    return f"content|{s}|{text}"
 
 
 def _is_sms_list_path(firebase_key: str) -> bool:
@@ -593,11 +873,22 @@ def _parse_sms_entry(firebase_key: str, value: Any) -> dict[str, Any] | None:
             if received_at:
                 break
 
+    push_id: int | None = None
+    for raw in (value.get("id"), value.get("push_id"), value.get("key")):
+        if raw is None:
+            continue
+        try:
+            push_id = int(raw)
+            break
+        except (TypeError, ValueError):
+            continue
+
     return {
         "firebase_key": firebase_key,
         "sender": sender,
         "message": body,
         "received_at": received_at,
+        "push_id": push_id,
     }
 
 
@@ -694,21 +985,26 @@ def _extract_sms_records(path: str, value: Any) -> list[dict[str, Any]]:
 
 
 async def _fetch_messages_high_water(root: str, device_id: str, timeout: float) -> int:
-    """Latest push-id under messages/{device_id} at monitoring start."""
-    url = f"{root}/messages/{device_id}.json?orderBy=%22%24key%22&limitToLast=1"
+    """Latest incoming SMS push-id — ignore inject/__OUT__ keys (mix with panel ids)."""
+    records = await _fetch_path_records(root, f"messages/{device_id}", timeout)
+    incoming_hw = _max_incoming_push_id(records)
+    if incoming_hw:
+        return incoming_hw
+    url = f"{root}/messages/{device_id}.json?orderBy=%22%24key%22&limitToLast=8"
     try:
         data = await _fetch_json(url, timeout=timeout)
     except httpx.HTTPError:
         return 0
     if not isinstance(data, dict) or not data:
         return 0
-    ids: list[int] = []
-    for key in data.keys():
-        try:
-            ids.append(int(key))
-        except ValueError:
-            continue
-    return max(ids) if ids else 0
+    prefix = f"messages/{device_id}"
+    parsed: list[dict[str, Any]] = []
+    for key, val in data.items():
+        if isinstance(val, dict):
+            rec = _parse_sms_entry(f"{prefix}/{key}", val)
+            if rec:
+                parsed.append(rec)
+    return _max_incoming_push_id(parsed)
 
 
 async def _fetch_messages_shallow_keys(root: str, device_id: str, timeout: float) -> set[str]:
@@ -741,9 +1037,63 @@ async def _fetch_path_records(root: str, path: str, timeout: float) -> list[dict
         return []
 
     records = _extract_sms_records(path, data)
+    if _MESSAGES_DEVICE_PATH_RE.match(path) and not records:
+        try:
+            fallback_url = f"{root}/{path}.json"
+            data = await _fetch_json(fallback_url, timeout=timeout)
+        except httpx.HTTPError:
+            data = None
+        if isinstance(data, dict) and data:
+            records = _extract_sms_records(path, data)
+            if records:
+                records = sorted(
+                    records,
+                    key=lambda item: _message_push_id(item) or 0,
+                )[-RECENT_MESSAGES_LIMIT:]
     if _MESSAGES_DEVICE_PATH_RE.match(path) and records:
         logger.debug("Firebase OTP poll %s -> %s SMS parsed", path, len(records))
     return records
+
+
+def _record_sort_key(record: dict[str, Any]) -> float:
+    received_at = record.get("received_at")
+    if isinstance(received_at, datetime):
+        return received_at.timestamp()
+    body_date = _parse_body_date(str(record.get("message") or ""))
+    if body_date:
+        return body_date.timestamp()
+    push_id = _message_push_id(record)
+    return float(push_id or 0)
+
+
+async def _fetch_panel_messages_for_poll(
+    root: str,
+    device_id: str,
+    timeout: float,
+) -> list[dict[str, Any]]:
+    """Full messages/{id} fetch — limitToLast misses OTP when keys are out of order."""
+    path = f"messages/{device_id}"
+    url = f"{root}/{path}.json"
+    try:
+        data = await _fetch_json(url, timeout=timeout)
+    except httpx.HTTPError as exc:
+        logger.warning("Panel SMS full fetch failed %s: %s", path, exc)
+        return []
+    records = _extract_sms_records(path, data)
+    if not records:
+        return []
+    records.sort(key=_record_sort_key)
+    if len(records) > PANEL_POLL_RECENT:
+        records = records[-PANEL_POLL_RECENT:]
+    return records
+
+
+def _poll_firebase_url(profile: MonitorProfile, device: Device) -> str | None:
+    from app.firebase_client import normalize_firebase_url
+
+    if device.firebase_source_url:
+        return normalize_firebase_url(device.firebase_source_url)
+    return _resolve_device_firebase_url(profile, device)
 
 
 def _generate_sms_paths(device: Device) -> list[str]:
@@ -919,6 +1269,48 @@ async def fetch_firebase_sms_for_device(
     return _dedupe_records(fallback_records)
 
 
+async def freeze_panel_inbox_baseline(
+    profile: MonitorProfile,
+    device: Device,
+    db,
+    *,
+    timeout: float = 2.5,
+) -> int:
+    """Mark every SMS already on panel before first poll — stops purane OTP flood."""
+    firebase_url = _resolve_device_firebase_url(profile, device)
+    if not firebase_url:
+        return 0
+    root = firebase_root_url(firebase_url)
+    poll_id = _messages_poll_id(device) or (device.name or "")
+    if not poll_id:
+        poll_id = await resolve_panel_messages_device_id(root, device, timeout)
+        poll_id = _save_messages_poll_id(device, poll_id, db)
+    if not poll_id:
+        return 0
+    records = await _fetch_panel_messages_for_poll(root, poll_id, timeout)
+    keys: set[str] = set()
+    for record in records:
+        sender = str(record.get("sender") or "")
+        body = str(record.get("message") or "")
+        keys.add(_record_dedup_key(record))
+        keys.add(_content_dedup_key(sender, body))
+    shallow = await _fetch_messages_shallow_keys(root, poll_id, timeout)
+    keys |= shallow
+    if keys:
+        mark_sms_keys_seen(device, keys)
+        meta = _meta_dict(device)
+        meta[BASELINE_META_KEY] = list(keys)
+        meta[HW_INIT_DONE_META] = True
+        meta[MESSAGES_HIGH_WATER_META] = 0
+        if profile.started_at:
+            meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
+        _save_meta(device, meta)
+        if db is not None:
+            db.commit()
+    logger.info("Panel inbox frozen device=%s keys=%s", poll_id, len(keys))
+    return len(keys)
+
+
 async def snapshot_firebase_sms_seen(
     profile: MonitorProfile,
     device: Device,
@@ -932,16 +1324,24 @@ async def snapshot_firebase_sms_seen(
     high_water = 0
     ignored = 0
     try:
-        for device_id in _device_ids(device):
+        poll_id = await resolve_panel_messages_device_id(root, device, SNAPSHOT_TIMEOUT_SEC)
+        poll_id = _save_messages_poll_id(device, poll_id, db)
+        if poll_id:
             high_water = max(
                 high_water,
                 await asyncio.wait_for(
-                    _fetch_messages_high_water(root, device_id, SNAPSHOT_TIMEOUT_SEC),
+                    _fetch_messages_high_water(root, poll_id, SNAPSHOT_TIMEOUT_SEC),
                     timeout=SNAPSHOT_TIMEOUT_SEC,
                 ),
             )
-            shallow = await _fetch_messages_shallow_keys(root, device_id, SNAPSHOT_TIMEOUT_SEC)
-            ignored = max(ignored, len(shallow))
+        shallow = await _fetch_messages_shallow_keys(root, poll_id, SNAPSHOT_TIMEOUT_SEC)
+        ignored = max(ignored, len(shallow))
+        if shallow:
+            mark_sms_keys_seen(device, shallow)
+            meta = _meta_dict(device)
+            meta[BASELINE_META_KEY] = list(shallow)
+            meta[HW_INIT_DONE_META] = True
+            _save_meta(device, meta)
     except (asyncio.TimeoutError, httpx.HTTPError) as exc:
         logger.warning("Firebase SMS baseline fetch failed for %s: %s", device.name, exc)
         _set_baseline_high_water(device, 0, profile.started_at)
@@ -949,7 +1349,14 @@ async def snapshot_firebase_sms_seen(
             db.commit()
         return 0
 
-    _set_baseline_high_water(device, high_water, profile.started_at)
+    if _is_synthetic_panel_key(high_water):
+        high_water = 0
+    meta = _meta_dict(device)
+    meta[MESSAGES_HIGH_WATER_META] = int(high_water)
+    if profile.started_at:
+        meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
+    meta[HW_INIT_DONE_META] = True
+    _save_meta(device, meta)
     if db is not None:
         db.commit()
     logger.info(
@@ -1082,16 +1489,22 @@ async def _ensure_messages_high_water(
     db,
 ) -> int:
     """First poll cycle — lock current Firebase tail without delivering backlog."""
-    hw = _messages_high_water(device)
-    if hw > 0:
-        return hw
+    meta = _meta_dict(device)
+    if meta.get(HW_INIT_DONE_META):
+        return _messages_high_water(device)
 
     root = firebase_root_url(firebase_url)
-    device_id = (device.name or "").strip()
+    fetch_timeout = _otp_poll_timeout()
+    device_id = _messages_poll_id(device)
     if not device_id:
+        device_id = await resolve_panel_messages_device_id(root, device, fetch_timeout)
+        device_id = _save_messages_poll_id(device, device_id, db)
+    if not device_id:
+        meta[HW_INIT_DONE_META] = True
+        _save_meta(device, meta)
+        db.commit()
         return 0
 
-    fetch_timeout = _otp_poll_timeout()
     high_water = await _fetch_messages_high_water(root, device_id, fetch_timeout)
     if not high_water:
         records = await _fetch_path_records(
@@ -1099,14 +1512,23 @@ async def _ensure_messages_high_water(
             f"messages/{device_id}",
             fetch_timeout,
         )
-        push_ids = [pid for pid in (_message_push_id(record) for record in records) if pid]
-        if push_ids:
-            high_water = max(push_ids)
+        high_water = _max_incoming_push_id(records)
 
-    _set_baseline_high_water(device, high_water, profile.started_at)
+    meta = _meta_dict(device)
+    meta[HW_INIT_DONE_META] = True
+    _save_meta(device, meta)
+    if _is_synthetic_panel_key(high_water):
+        high_water = 0
+    meta = _meta_dict(device)
+    meta[MESSAGES_HIGH_WATER_META] = int(high_water)
+    if profile.started_at:
+        meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
+    meta[HW_INIT_DONE_META] = True
+    _save_meta(device, meta)
     db.commit()
     logger.info(
-        "OTP high_water init device=%s high_water=%s (lock latest, no bulk)",
+        "OTP high_water init device=%s poll_id=%s high_water=%s (lock latest, no bulk)",
+        device.name,
         device_id,
         high_water,
     )
@@ -1122,35 +1544,47 @@ async def _poll_messages_otp_only(
     """Single-path OTP poll: messages/{device_id} tail only -> bot DM."""
     from app.telegram_notify import send_otp_received_dm
 
-    device_id = (device.name or "").strip()
+    root = firebase_root_url(firebase_url)
+    fetch_timeout = _otp_poll_timeout()
+    device_id = _messages_poll_id(device)
     if not device_id:
-        logger.warning("OTP poll skip: empty device name")
+        device_id = await resolve_panel_messages_device_id(root, device, fetch_timeout)
+        device_id = _save_messages_poll_id(device, device_id, db)
+    if not device_id:
+        logger.warning("OTP poll skip: no messages/{id} on panel for %s", device.name)
         return 0
 
     await _ensure_messages_high_water(profile, device, firebase_url, db)
+    await _repair_inflated_high_water_mark(device, root, device_id, db)
     high_water = _messages_high_water(device)
 
-    root = firebase_root_url(firebase_url)
-    path = f"messages/{device_id}"
     try:
         fetch_timeout = _otp_poll_timeout()
         records = await asyncio.wait_for(
-            _fetch_path_records(root, path, fetch_timeout),
-            timeout=fetch_timeout + 0.18,
+            _fetch_panel_messages_for_poll(root, device_id, fetch_timeout),
+            timeout=fetch_timeout + 0.65,
         )
+        if not records:
+            device_id = await resolve_panel_messages_device_id(root, device, fetch_timeout)
+            device_id = _save_messages_poll_id(device, device_id, db)
+            if device_id:
+                records = await _fetch_panel_messages_for_poll(root, device_id, fetch_timeout)
     except (asyncio.TimeoutError, httpx.HTTPError, Exception) as exc:
         logger.warning("OTP poll failed device=%s: %s", device_id, exc)
         return 0
 
+    if not records:
+        logger.debug("OTP poll empty device=%s firebase=%s", device_id, firebase_url)
+        return 0
+
     candidates: list[dict[str, Any]] = []
     for record in records:
-        push_id = _message_push_id(record)
-        if push_id is None or not _should_deliver_otp_record(record, device):
+        if not _should_deliver_otp_record(record, device, profile):
             continue
+        push_id = _message_push_id(record)
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
         if _is_poll_noise_record(sender, body) or _is_outgoing_firebase_log(sender, body):
-            _bump_messages_high_water(device, push_id)
             mark_sms_keys_seen(device, {_record_dedup_key(record)})
             continue
         candidates.append(record)
@@ -1164,51 +1598,86 @@ async def _poll_messages_otp_only(
             )
         return 0
 
-    # One bot message per poll — newest OTP only (no bulk flood).
-    record = max(candidates, key=lambda item: _message_push_id(item) or 0)
-    push_id = _message_push_id(record)
-    sender = str(record.get("sender") or "Unknown")
-    body = str(record.get("message") or "")
-
+    from app.incoming_delivery_guard import try_claim_incoming_delivery
     from app.firebase_sync import forward_incoming_to_mynum
 
-    inject_task = asyncio.create_task(
-        forward_incoming_to_mynum(db, profile, device, sender, body)
-    )
-    dm_task = asyncio.create_task(send_otp_received_dm(profile.telegram_user_id, sender, body))
-    try:
-        await inject_task
-    except Exception as exc:
-        logger.warning(
-            "OTP inject to /mynum failed device=%s sender=%s: %s",
-            device_id,
+    deliver_list = sorted(
+        candidates,
+        key=lambda item: _message_push_id(item) or 0,
+    )[-MAX_OTP_DELIVER_PER_POLL:]
+
+    import time as _time
+
+    delivered = 0
+    poll_started = _time.monotonic()
+    for record in deliver_list:
+        push_id = _message_push_id(record)
+        sender = str(record.get("sender") or "Unknown")
+        body = str(record.get("message") or "")
+
+        if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
+            mark_sms_keys_seen(
+                device,
+                {
+                    _record_dedup_key(record),
+                    _content_dedup_key(sender, body),
+                },
+            )
+            if push_id is not None:
+                _bump_messages_high_water(device, int(push_id))
+            continue
+
+        mark_sms_keys_seen(
+            device,
+            {_record_dedup_key(record), _content_dedup_key(sender, body)},
+        )
+        if push_id is not None:
+            _bump_messages_high_water(device, int(push_id))
+        db.commit()
+
+        inject_task = asyncio.create_task(
+            forward_incoming_to_mynum(db, profile, device, sender, body)
+        )
+        relay_ms = max(1, int((_time.monotonic() - poll_started) * 1000))
+        dm_task = asyncio.create_task(
+            send_otp_received_dm(
+                profile.telegram_user_id,
+                sender,
+                body,
+                relay_ms=relay_ms,
+            )
+        )
+        try:
+            await inject_task
+        except Exception as exc:
+            logger.warning(
+                "OTP inject to /mynum failed device=%s sender=%s: %s",
+                device_id,
+                sender,
+                exc,
+            )
+        ok = await dm_task
+        if not ok:
+            logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
+            continue
+
+        save_sms(
+            db,
+            sender=sender,
+            message=body,
+            device_name=device.name,
+            received_at=record.get("received_at"),
+        )
+        db.commit()
+        delivered += 1
+        logger.info(
+            "OTP delivered to bot user=%s sender=%s push_id=%s",
+            profile.telegram_user_id,
             sender,
-            exc,
+            push_id,
         )
 
-    ok = await dm_task
-    if not ok:
-        logger.error("OTP bot DM failed user=%s sender=%s id=%s", profile.telegram_user_id, sender, push_id)
-        return 0
-
-    save_sms(
-        db,
-        sender=sender,
-        message=body,
-        device_name=device.name,
-        received_at=record.get("received_at"),
-    )
-    _bump_messages_high_water(device, int(push_id))
-    for skipped in candidates:
-        mark_sms_keys_seen(device, {_record_dedup_key(skipped)})
-    db.commit()
-    logger.info(
-        "OTP delivered to bot user=%s sender=%s push_id=%s (1 per poll)",
-        profile.telegram_user_id,
-        sender,
-        push_id,
-    )
-    return 1
+    return delivered
 
 
 async def _poll_one_monitoring_profile(profile_id: int) -> int:
@@ -1222,7 +1691,7 @@ async def _poll_one_monitoring_profile(profile_id: int) -> int:
         if not device:
             return 0
 
-        firebase_url = _resolve_device_firebase_url(profile, device)
+        firebase_url = _poll_firebase_url(profile, device)
         if not firebase_url:
             logger.warning("OTP poll skip user=%s: no firebase URL", profile.telegram_user_id)
             return 0

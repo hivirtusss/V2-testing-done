@@ -366,24 +366,26 @@ async def _prepare_monitoring_background(user_id: int, profile_id: int, device_i
         db.close()
 
 
-async def _background_startup_wake(profile_id: int, device_id: int) -> None:
-    """Startup inject + APK wake — never block SUCCESS card."""
+async def _background_startup_wake(
+    profile_id: int,
+    device_id: int,
+    *,
+    skip_startup_test: bool = False,
+) -> None:
+    """APK wake — startup inject already inline on startmonitor when skip_startup_test."""
     db = SessionLocal()
     try:
         profile = db.query(MonitorProfile).filter(MonitorProfile.id == profile_id).first()
         device = db.query(Device).filter(Device.id == device_id).first()
         if not profile or not device or not profile.is_monitoring:
             return
-        from app.firebase_sync import send_recharge_check_sms, wake_apk_monitoring
+        from app.firebase_sync import send_polling_startup_test, wake_apk_monitoring
 
-        await asyncio.wait_for(
-            asyncio.gather(
-                send_polling_startup_test(db, profile, device, skip_config=True),
-                send_recharge_check_sms(db, profile, device),
-                wake_apk_monitoring(profile, device),
-            ),
-            timeout=8.0,
-        )
+        tasks = [wake_apk_monitoring(profile, device)]
+        if not skip_startup_test:
+            tasks.insert(0, send_polling_startup_test(db, profile, device, skip_config=True))
+
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=8.0)
     except Exception as exc:
         logger.warning("Background startup/wake failed: %s", exc)
     finally:
@@ -1540,14 +1542,59 @@ async def _activate_monitoring(
 
     profile, device = start_monitoring(db, user_id)
 
-    from app.firebase_sms_sync import mark_monitoring_baseline_started
+    from app.firebase_sms_sync import (
+        clear_sms_baseline,
+        freeze_panel_inbox_baseline,
+        lock_device_firebase_messages_id,
+        mark_monitoring_baseline_started,
+    )
+
+    try:
+        await asyncio.wait_for(
+            lock_device_firebase_messages_id(db, profile, device, timeout=2.0),
+            timeout=2.5,
+        )
+        db.refresh(device)
+    except Exception as exc:
+        logger.warning("Pull ID lock at monitoring start: %s", exc)
+
+    clear_sms_baseline(device)
+    db.commit()
+
+    ignored = 0
+    try:
+        ignored = await asyncio.wait_for(
+            freeze_panel_inbox_baseline(profile, device, db, timeout=2.2),
+            timeout=2.5,
+        )
+    except Exception as exc:
+        logger.warning("Inbox freeze failed: %s", exc)
 
     mark_monitoring_baseline_started(device, profile, db)
     asyncio.create_task(_background_monitoring_baseline(profile.id, device.id))
     asyncio.create_task(_prepare_monitoring_background(user_id, profile.id, device.id))
-    asyncio.create_task(_background_startup_wake(profile.id, device.id))
 
-    return profile, device, 0, 15, False
+    from app.firebase_sync import send_polling_startup_test, send_recharge_check_sms
+
+    try:
+        await asyncio.wait_for(send_recharge_check_sms(db, profile, device), timeout=1.5)
+    except Exception as exc:
+        logger.warning("Inline recharge CHACHA JI failed: %s", exc)
+
+    startup_test_sent = False
+    inject_total_ms = 15
+    try:
+        sent, inject_total_ms = await asyncio.wait_for(
+            send_polling_startup_test(db, profile, device, skip_config=True),
+            timeout=2.0,
+        )
+        startup_test_sent = bool(sent)
+    except Exception as exc:
+        logger.warning("Inline startup test failed: %s", exc)
+
+    asyncio.create_task(_background_startup_wake(profile.id, device.id, skip_startup_test=True))
+
+    return profile, device, ignored, inject_total_ms or 15, startup_test_sent
 
 
 def _monitoring_start_error_hint(message: str) -> str:

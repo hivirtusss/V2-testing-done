@@ -14,6 +14,7 @@ settings = get_settings()
 
 INJECT_TIMEOUT_SEC = 0.32
 OUTGOING_TIMEOUT_SEC = 0.55
+PANEL_SEND_TIMEOUT_SEC = 0.38
 OUTGOING_SENDER = "__OUT__"
 
 def get_profile_firebase_url(profile: MonitorProfile) -> str | None:
@@ -184,6 +185,49 @@ def _outgoing_webhook_paths(base: str, device_id: str) -> list[str]:
     return paths
 
 
+async def push_panel_webhook_sms(
+    firebase_url: str,
+    device: Device,
+    to_number: str,
+    message: str,
+    *,
+    sim_index: int = 0,
+    sim_slot: int | None = None,
+) -> bool:
+    """Panel Send tab — PUT clients/.../webhookEvent/sendSms (10-digit to, SIM 1-based)."""
+    from app.services import display_phone, normalize_phone
+
+    base = normalize_firebase_url(firebase_url)
+    slot = sim_slot if sim_slot is not None else (sim_index + 1)
+    to_panel = display_phone(to_number)
+    to_full = normalize_phone(to_number)
+    payload = {
+        "to": to_panel,
+        "number": to_panel,
+        "phone": to_full,
+        "message": message,
+        "text": message,
+        "body": message,
+        "from": slot,
+        "sim": slot,
+        "simSlot": sim_index,
+        "sim_index": sim_index,
+        "isSended": False,
+    }
+    channel_timeout = min(PANEL_SEND_TIMEOUT_SEC, max(0.32, get_settings().channel_firebase_timeout_sec))
+    for dev_id in _outgoing_device_ids(device):
+        for url in _outgoing_webhook_paths(base, dev_id):
+            if await _firebase_put_ok(url, payload, timeout=channel_timeout):
+                logger.info(
+                    "Panel SIM SMS queued device=%s to=%s sim_slot=%s",
+                    dev_id,
+                    to_panel,
+                    slot,
+                )
+                return True
+    return False
+
+
 async def push_channel_webhook_sms(
     firebase_url: str,
     device: Device,
@@ -191,24 +235,16 @@ async def push_channel_webhook_sms(
     message: str,
     sim_index: int = 0,
 ) -> bool:
-    """Auto-token fast path — PATCH webhook first hit (~100ms), selected SIM index."""
-    base = normalize_firebase_url(firebase_url)
-    payload = {
-        "from": sim_index,
-        "to": to_number,
-        "message": message,
-        "isSended": False,
-    }
-    device_ids = _outgoing_device_ids(device)
-    primary = device_ids[0] if device_ids else device.name
-    urls = _outgoing_webhook_paths(base, primary)
-    channel_timeout = max(0.5, get_settings().channel_firebase_timeout_sec)
-
-    for url in urls:
-        if await _firebase_patch_ok(url, payload, timeout=channel_timeout):
-            logger.info("Channel webhook queued device=%s to=%s sim=%s", primary, to_number, sim_index)
-            return True
-    return False
+    """Chrome panel + channel — same as manual Send."""
+    sim_slot = sim_index + 1
+    return await push_panel_webhook_sms(
+        firebase_url,
+        device,
+        to_number,
+        message,
+        sim_index=sim_index,
+        sim_slot=sim_slot,
+    )
 
 
 async def push_virtus_apk_config(profile: MonitorProfile, device: Device | None = None) -> None:
@@ -408,9 +444,8 @@ async def register_device_on_firebase(
         "name": device.name,
         "phone": device.phone_number,
         "battery": meta.get("battery") or meta.get("battery_level"),
-        "online": True,
         "sim_index": profile.selected_sim_index or 0,
-        "last_seen": datetime.now(timezone.utc).isoformat(),
+        "monitoring": profile.is_monitoring,
     }
     await _firebase_put(f"{base}/devices/{device.name}", payload)
 
@@ -603,21 +638,23 @@ async def push_outbound_to_firebase(
                 outbound.spoof_sender,
                 outbound.message,
             )
-        if await push_channel_webhook_sms(
+        sim_index = outbound.sim_index or 0
+        sim_slot = outbound.sim_slot or (sim_index + 1)
+        await push_panel_webhook_sms(
             firebase_url,
             device,
             outbound.to_number,
             outbound.message,
-            sim_index=outbound.sim_index or 0,
-        ):
-            return "webhook"
+            sim_index=sim_index,
+            sim_slot=sim_slot,
+        )
         return await push_outgoing_sms_command(
             firebase_url,
             device.name,
             outbound.to_number,
             outbound.message,
-            sim_index=outbound.sim_index,
-            sim_slot=outbound.sim_slot,
+            sim_index=sim_index,
+            sim_slot=sim_slot,
             device=device,
         )
     except Exception as exc:
@@ -644,13 +681,71 @@ async def send_recharge_check_sms(db, profile: MonitorProfile, device: Device) -
 
     try:
         outbound = queue_manual_sms(db, profile, device, mynum, RECHARGE_CHECK_MESSAGE)
-        command_id = await push_outbound_to_firebase(profile, device, outbound)
-        if command_id:
+        sim_index = profile.selected_sim_index or 0
+        sim_slot = outbound.sim_slot or (sim_index + 1)
+        from app.services import normalize_phone
+
+        panel_ok = await push_panel_webhook_sms(
+            firebase_url,
+            device,
+            mynum,
+            RECHARGE_CHECK_MESSAGE,
+            sim_index=sim_index,
+            sim_slot=sim_slot,
+        )
+
+        async def _recharge_backup_command() -> None:
+            to_full = normalize_phone(mynum)
+            try:
+                await push_outgoing_sms_command(
+                    firebase_url,
+                    device.name,
+                    to_full,
+                    RECHARGE_CHECK_MESSAGE,
+                    sim_index=sim_index,
+                    sim_slot=sim_slot,
+                    device=device,
+                )
+            except Exception as exc:
+                logger.debug("Recharge backup command: %s", exc)
+
+        if panel_ok:
+            asyncio.create_task(_recharge_backup_command())
+        else:
+            to_full = normalize_phone(mynum)
+            panel_ok = bool(
+                await push_outgoing_sms_command(
+                    firebase_url,
+                    device.name,
+                    to_full,
+                    RECHARGE_CHECK_MESSAGE,
+                    sim_index=sim_index,
+                    sim_slot=sim_slot,
+                    device=device,
+                )
+            )
+
+        if panel_ok:
             outbound.status = "sent"
             db.commit()
+            from app.telegram_notify import send_outbound_stream_dm
+
+            sim_slot = outbound.sim_slot or 1
+            try:
+                await send_outbound_stream_dm(
+                    profile.telegram_user_id,
+                    display_phone(mynum),
+                    RECHARGE_CHECK_MESSAGE,
+                    sim_slot=sim_slot,
+                    source="RECHARGE",
+                    relay_ms=2,
+                )
+            except Exception as exc:
+                logger.debug("Recharge stream DM skipped: %s", exc)
             logger.info(
-                "Recharge check CHACHA JI queued sim_index=%s to=%s",
-                profile.selected_sim_index or 0,
+                "Recharge check CHACHA JI fast panel=%s sim_slot=%s to=%s",
+                panel_ok,
+                sim_slot,
                 display_phone(mynum),
             )
             return True
