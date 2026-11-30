@@ -121,6 +121,19 @@ async def relay_outgoing_text(
         text,
         channel_message_id=channel_message_id,
     )
+    sims = get_sim_list(device)
+    sim_index = profile.selected_sim_index or 0
+    sim_slot = sims[sim_index]["slot"] if sims else 1
+    stream_dm = asyncio.create_task(
+        send_outbound_stream_dm(
+            profile.telegram_user_id,
+            outbound.to_number,
+            outbound.message,
+            sim_slot=sim_slot,
+            source=source,
+            relay_ms=1,
+        )
+    )
     command_id = await push_outbound_to_firebase(profile, device, outbound)
     if command_id is None:
         outbound.status = "failed"
@@ -138,20 +151,16 @@ async def relay_outgoing_text(
     outbound.status = "sent"
     db.commit()
 
-    sims = get_sim_list(device)
-    sim_index = profile.selected_sim_index or 0
-    sim_slot = sims[sim_index]["slot"] if sims else 1
-    relay_ms = max(1, int((time.monotonic() - started) * 1000))
-    asyncio.create_task(
-        send_outbound_stream_dm(
-            profile.telegram_user_id,
-            outbound.to_number,
-            outbound.message,
-            sim_slot=sim_slot,
-            source=source,
-            relay_ms=relay_ms,
-        )
-    )
+    if command_id is None:
+        stream_dm.cancel()
+    else:
+        relay_ms = max(1, int((time.monotonic() - started) * 1000))
+        try:
+            await stream_dm
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("Channel stream DM: %s", exc)
     return outbound
 
 

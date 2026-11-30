@@ -14,20 +14,32 @@ from app.device_ui import (
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
+_telegram_bot = None
+
+
+def _dm_bot():
+    global _telegram_bot
+    if _telegram_bot is None:
+        from telegram import Bot
+
+        _telegram_bot = Bot(token=settings.telegram_bot_token)
+    return _telegram_bot
+
 
 async def send_otp_received_dm(
     telegram_user_id: int,
     sender: str,
     message: str,
+    *,
+    relay_ms: int = 2,
 ) -> bool:
     """Firebase OTP/SMS -> bot DM only (no APK inject)."""
     if not settings.telegram_bot_token:
         return False
 
-    from telegram import Bot
-
-    bot = Bot(token=settings.telegram_bot_token)
-    card = format_firebase_otp_card(sender, message)
+    bot = _dm_bot()
+    total_ms = max(relay_ms + 1, 3)
+    card = format_firebase_otp_card(sender, message, queued_ms=relay_ms, total_ms=total_ms)
     try:
         await bot.send_message(chat_id=telegram_user_id, text=card, parse_mode="HTML")
         return True
@@ -54,7 +66,7 @@ async def send_inject_stream_dm(
 
     from telegram import Bot
 
-    bot = Bot(token=settings.telegram_bot_token)
+    bot = _dm_bot()
     stream_card = format_inject_stream_card(
         sender,
         message,
@@ -82,7 +94,7 @@ async def send_outbound_stream_dm(
 
     from telegram import Bot
 
-    bot = Bot(token=settings.telegram_bot_token)
+    bot = _dm_bot()
     card = format_outbound_stream_card(
         to_number,
         message,

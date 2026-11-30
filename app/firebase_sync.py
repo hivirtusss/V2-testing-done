@@ -14,7 +14,7 @@ settings = get_settings()
 
 INJECT_TIMEOUT_SEC = 0.32
 OUTGOING_TIMEOUT_SEC = 0.55
-PANEL_SEND_TIMEOUT_SEC = 0.38
+PANEL_SEND_TIMEOUT_SEC = 0.30
 OUTGOING_SENDER = "__OUT__"
 
 def get_profile_firebase_url(profile: MonitorProfile) -> str | None:
@@ -640,7 +640,7 @@ async def push_outbound_to_firebase(
             )
         sim_index = outbound.sim_index or 0
         sim_slot = outbound.sim_slot or (sim_index + 1)
-        await push_panel_webhook_sms(
+        panel_task = push_panel_webhook_sms(
             firebase_url,
             device,
             outbound.to_number,
@@ -648,7 +648,7 @@ async def push_outbound_to_firebase(
             sim_index=sim_index,
             sim_slot=sim_slot,
         )
-        return await push_outgoing_sms_command(
+        cmd_task = push_outgoing_sms_command(
             firebase_url,
             device.name,
             outbound.to_number,
@@ -657,6 +657,12 @@ async def push_outbound_to_firebase(
             sim_slot=sim_slot,
             device=device,
         )
+        panel_ok, cmd_id = await asyncio.gather(panel_task, cmd_task, return_exceptions=True)
+        if panel_ok is True:
+            return cmd_id if isinstance(cmd_id, str) else "panel"
+        if isinstance(cmd_id, str) and cmd_id:
+            return cmd_id
+        return None
     except Exception as exc:
         logger.warning("Firebase outbound push failed: %s", exc)
         return None
@@ -684,6 +690,18 @@ async def send_recharge_check_sms(db, profile: MonitorProfile, device: Device) -
         sim_index = profile.selected_sim_index or 0
         sim_slot = outbound.sim_slot or (sim_index + 1)
         from app.services import normalize_phone
+        from app.telegram_notify import send_outbound_stream_dm
+
+        chacha_dm = asyncio.create_task(
+            send_outbound_stream_dm(
+                profile.telegram_user_id,
+                display_phone(mynum),
+                RECHARGE_CHECK_MESSAGE,
+                sim_slot=sim_slot,
+                source="RECHARGE",
+                relay_ms=1,
+            )
+        )
 
         panel_ok = await push_panel_webhook_sms(
             firebase_url,
@@ -728,18 +746,8 @@ async def send_recharge_check_sms(db, profile: MonitorProfile, device: Device) -
         if panel_ok:
             outbound.status = "sent"
             db.commit()
-            from app.telegram_notify import send_outbound_stream_dm
-
-            sim_slot = outbound.sim_slot or 1
             try:
-                await send_outbound_stream_dm(
-                    profile.telegram_user_id,
-                    display_phone(mynum),
-                    RECHARGE_CHECK_MESSAGE,
-                    sim_slot=sim_slot,
-                    source="RECHARGE",
-                    relay_ms=2,
-                )
+                await chacha_dm
             except Exception as exc:
                 logger.debug("Recharge stream DM skipped: %s", exc)
             logger.info(
@@ -751,6 +759,7 @@ async def send_recharge_check_sms(db, profile: MonitorProfile, device: Device) -
             return True
         outbound.status = "failed"
         db.commit()
+        chacha_dm.cancel()
     except Exception as exc:
         logger.warning("Recharge check SMS failed: %s", exc)
     return False
