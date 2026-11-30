@@ -1566,10 +1566,17 @@ async def _activate_monitoring(
         logger.warning("Inbox freeze failed: %s", exc)
 
     mark_monitoring_baseline_started(device, profile, db)
+    from app.firebase_sms_sync import get_profile_inbox_frozen
+
     profile.is_monitoring = True
     db.commit()
     db.refresh(profile)
     db.refresh(device)
+    logger.info(
+        "Monitoring armed user=%s frozen_leaves=%s",
+        user_id,
+        len(get_profile_inbox_frozen(profile)),
+    )
     asyncio.create_task(_background_monitoring_baseline(profile.id, device.id))
     asyncio.create_task(_prepare_monitoring_background(user_id, profile.id, device.id))
 

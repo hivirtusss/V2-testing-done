@@ -1466,6 +1466,8 @@ async def freeze_panel_inbox_baseline(
         incoming_hw = 0
     _save_initial_frozen_leaves(device, frozen_leaves)
     save_profile_inbox_freeze(profile, frozen_leaves, db)
+    if db is not None:
+        db.refresh(profile)
     mark_sms_keys_seen(device, frozen_leaves)
     meta = _meta_dict(device)
     meta[HW_INIT_DONE_META] = True
@@ -1487,10 +1489,12 @@ async def freeze_panel_inbox_baseline(
                 len(frozen_leaves),
                 verify,
             )
+    profile_leaves = len(get_profile_inbox_frozen(profile))
     logger.info(
-        "Panel inbox frozen device=%s leaves=%s hw=%s",
+        "Panel inbox frozen device=%s leaves=%s profile_db=%s hw=%s",
         poll_id,
         len(frozen_leaves),
+        profile_leaves,
         incoming_hw,
     )
     return len(keys)
@@ -1731,17 +1735,8 @@ async def _poll_messages_otp_only(
 
     db.refresh(device)
     db.refresh(profile)
-    if profile:
-        db.refresh(profile, attribute_names=["inbox_frozen_json", "started_at", "is_monitoring"])
     if not profile.is_monitoring:
         return 0
-    if _meta_dict(device).get(HW_INIT_DONE_META) and not _session_inbox_frozen(device, profile):
-        logger.warning(
-            "OTP poll blocked device=%s: inbox freeze not loaded (restart monitoring)",
-            device.name,
-        )
-        return 0
-
     root = firebase_root_url(firebase_url)
     fetch_timeout = _otp_poll_timeout()
     device_id = _messages_poll_id(device)
@@ -1752,7 +1747,7 @@ async def _poll_messages_otp_only(
         logger.warning("OTP poll skip: no messages/{id} on panel for %s", device.name)
         return 0
 
-    if not _session_inbox_frozen(device, profile):
+    if not _meta_dict(device).get(HW_INIT_DONE_META):
         await _ensure_messages_high_water(profile, device, firebase_url, db)
         await _repair_inflated_high_water_mark(device, root, device_id, db)
         db.refresh(device)
@@ -1814,10 +1809,6 @@ async def _poll_messages_otp_only(
         push_id = _message_push_id(record)
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
-
-        if _panel_row_frozen(record, device, profile):
-            _mark_row_seen(device, record, db)
-            continue
 
         if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
             mark_sms_keys_seen(device, _inbox_row_identities(record))
