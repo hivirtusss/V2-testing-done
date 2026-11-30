@@ -112,6 +112,7 @@ MESSAGES_HIGH_WATER_META = "firebase_messages_high_water"
 MESSAGES_POLL_ID_META = "firebase_messages_poll_id"
 HW_INIT_DONE_META = "firebase_hw_init_done"
 FROZEN_PANEL_KEYS_META = "firebase_frozen_panel_keys"
+INITIAL_FROZEN_META = "firebase_initial_frozen_keys"
 SMS_PATHS_META_KEY = "firebase_sms_paths"
 MAX_SEEN_KEYS = 20000
 MAX_CACHED_SMS_PATHS = 50
@@ -346,8 +347,17 @@ def get_frozen_panel_keys(device: Device) -> set[str]:
     return set()
 
 
+def get_initial_frozen_keys(device: Device) -> set[str]:
+    """Immutable snapshot at /startmonitor — never truncated by later pins."""
+    meta = _meta_dict(device)
+    raw = meta.get(INITIAL_FROZEN_META) or meta.get(FROZEN_PANEL_KEYS_META) or []
+    if isinstance(raw, list):
+        return {str(item) for item in raw}
+    return set()
+
+
 def _panel_row_frozen(record: dict[str, Any], device: Device) -> bool:
-    frozen = get_frozen_panel_keys(device)
+    frozen = get_initial_frozen_keys(device) or get_frozen_panel_keys(device)
     if not frozen:
         return False
     firebase_key = str(record.get("firebase_key") or "")
@@ -399,6 +409,7 @@ def clear_sms_baseline(device: Device) -> None:
     meta.pop(HW_INIT_DONE_META, None)
     meta.pop(MESSAGES_POLL_ID_META, None)
     meta.pop(FROZEN_PANEL_KEYS_META, None)
+    meta.pop(INITIAL_FROZEN_META, None)
     _save_meta(device, meta)
 
 
@@ -587,15 +598,8 @@ def _inbox_row_identities(record: dict[str, Any]) -> set[str]:
 
 
 def _pin_inbox_row_handled(device: Device, record: dict[str, Any], db) -> None:
-    """Mark row seen + frozen so purane never replay; nayi row unaffected."""
-    ids = _inbox_row_identities(record)
-    mark_sms_keys_seen(device, ids)
-    meta = _meta_dict(device)
-    frozen = get_frozen_panel_keys(device) | ids
-    if len(frozen) > MAX_SEEN_KEYS:
-        frozen = set(list(frozen)[-MAX_SEEN_KEYS:])
-    meta[FROZEN_PANEL_KEYS_META] = list(frozen)
-    _save_meta(device, meta)
+    """Seen only — initial frozen list stays fixed (purane); nayi row unaffected."""
+    mark_sms_keys_seen(device, _inbox_row_identities(record))
     db.commit()
 
 
@@ -634,8 +638,6 @@ def _should_deliver_otp_record(
     if push_id is None:
         return bool(firebase_key)
     if _is_synthetic_panel_key(push_id):
-        if not get_frozen_panel_keys(device):
-            return False
         return True
     return push_id > hw
 
@@ -1399,7 +1401,9 @@ async def freeze_panel_inbox_baseline(
     if not _is_plausible_incoming_push_id(incoming_hw):
         incoming_hw = 0
     meta = _meta_dict(device)
-    meta[FROZEN_PANEL_KEYS_META] = list(frozen_panel)
+    frozen_list = list(frozen_panel)
+    meta[FROZEN_PANEL_KEYS_META] = frozen_list
+    meta[INITIAL_FROZEN_META] = frozen_list
     meta[HW_INIT_DONE_META] = True
     meta[MESSAGES_HIGH_WATER_META] = int(incoming_hw)
     if profile.started_at:
@@ -1733,12 +1737,10 @@ async def _poll_messages_otp_only(
         body = str(record.get("message") or "")
 
         if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
-            _pin_inbox_row_handled(device, record, db)
-            if push_id is not None:
-                _bump_messages_high_water(device, int(push_id))
+            mark_sms_keys_seen(device, _inbox_row_identities(record))
+            db.commit()
             continue
 
-        _pin_inbox_row_handled(device, record, db)
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
 
@@ -1762,6 +1764,8 @@ async def _poll_messages_otp_only(
         if not ok:
             logger.error("OTP bot DM failed user=%s sender=%s", profile.telegram_user_id, sender)
             continue
+
+        _pin_inbox_row_handled(device, record, db)
 
         save_sms(
             db,
