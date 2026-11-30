@@ -7,7 +7,8 @@ import time
 
 _lock = threading.Lock()
 _recent_deliveries: dict[tuple[int, str], float] = {}
-TTL_SEC = 4.0
+# Same sender+body must not spam Telegram/inject across poll cycles (0.4s).
+TTL_SEC = 3600.0
 
 
 def _fingerprint(sender: str, body: str) -> str:

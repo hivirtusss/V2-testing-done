@@ -669,6 +669,9 @@ def _inbox_row_identities(record: dict[str, Any]) -> set[str]:
     pid = _message_push_id(record)
     if pid is not None:
         ids.add(str(pid))
+    sender = str(record.get("sender") or "")
+    body = str(record.get("message") or "")
+    ids.add(_content_dedup_key(sender, body))
     return ids
 
 
@@ -689,7 +692,12 @@ def _should_deliver_otp_record(
         return False
     if _panel_row_frozen(record, device, profile):
         return False
-    if _record_dedup_key(record) in get_seen_sms_keys(device):
+    seen = get_seen_sms_keys(device)
+    if _record_dedup_key(record) in seen:
+        return False
+    sender = str(record.get("sender") or "")
+    body = str(record.get("message") or "")
+    if _content_dedup_key(sender, body) in seen:
         return False
 
     firebase_key = str(record.get("firebase_key") or "")
@@ -1784,6 +1792,23 @@ async def _poll_messages_otp_only(
             continue
         candidates.append(record)
 
+    if candidates:
+        unique: dict[str, dict[str, Any]] = {}
+        dup_keys: set[str] = set()
+        for record in candidates:
+            sender = str(record.get("sender") or "Unknown")
+            body = str(record.get("message") or "")
+            ck = _content_dedup_key(sender, body)
+            if ck in unique:
+                dup_keys |= _inbox_row_identities(record)
+                continue
+            unique[ck] = record
+        if dup_keys:
+            mark_sms_keys_seen(device, dup_keys)
+            db.commit()
+            db.refresh(device)
+        candidates = list(unique.values())
+
     if not candidates:
         if records:
             logger.debug(
@@ -1813,7 +1838,12 @@ async def _poll_messages_otp_only(
         if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
             mark_sms_keys_seen(device, _inbox_row_identities(record))
             db.commit()
+            db.refresh(device)
             continue
+
+        mark_sms_keys_seen(device, _inbox_row_identities(record))
+        db.commit()
+        db.refresh(device)
 
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
