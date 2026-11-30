@@ -1,3 +1,3 @@
 """Bump when card/APK deploy changes — check via GET /health deploy_tag."""
 
-DEPLOY_TAG = "tail-poll-new-sms-8042"
+DEPLOY_TAG = "no-last12-on-start-8042"

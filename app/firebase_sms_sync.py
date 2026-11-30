@@ -587,16 +587,15 @@ def _should_deliver_otp_record(
     if _record_dedup_key(record) in baseline:
         return False
 
-    meta = _meta_dict(device)
-    if meta.get(HW_INIT_DONE_META):
-        return True
-
     push_id = _message_push_id(record)
+    hw = _messages_high_water(device)
     if push_id is None:
-        return bool(firebase_key)
+        return False
     if _is_synthetic_panel_key(push_id):
+        if profile and not _sms_after_monitoring_start(record, profile):
+            return False
         return True
-    return push_id > _messages_high_water(device)
+    return push_id > hw
 
 
 def _parse_body_date(text: str) -> datetime | None:
@@ -1326,10 +1325,13 @@ async def freeze_panel_inbox_baseline(
         poll_id = _save_messages_poll_id(device, poll_id, db)
     if not poll_id:
         return 0
-    records = await _fetch_path_records(root, f"messages/{poll_id}", timeout)
+    records = await _fetch_panel_messages_for_poll(root, poll_id, max(timeout, 1.1))
     keys: set[str] = set()
     for record in records:
+        sender = str(record.get("sender") or "")
+        body = str(record.get("message") or "")
         keys.add(_record_dedup_key(record))
+        keys.add(_content_dedup_key(sender, body))
     shallow = await _fetch_messages_shallow_keys(root, poll_id, timeout)
     keys |= shallow
     frozen_panel: set[str] = set(shallow)
@@ -1382,6 +1384,8 @@ async def snapshot_firebase_sms_seen(
     db=None,
 ) -> int:
     """On monitoring start — mark every existing Firebase SMS as baseline (ignored)."""
+    if get_frozen_panel_keys(device):
+        return len(get_baseline_sms_keys(device))
     firebase_url = _resolve_device_firebase_url(profile, device)
     if not firebase_url:
         return 0
