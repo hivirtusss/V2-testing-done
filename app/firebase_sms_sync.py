@@ -388,23 +388,6 @@ def baseline_ready(device: Device, profile: MonitorProfile) -> bool:
     return meta.get(BASELINE_AT_META_KEY) == started
 
 
-def monitoring_poll_ready(device: Device, profile: MonitorProfile) -> bool:
-    """Poll only after inbox freeze committed — avoids purane SMS race at /startmonitor."""
-    if not profile.is_monitoring:
-        return False
-    meta = _meta_dict(device)
-    if not meta.get(HW_INIT_DONE_META):
-        return False
-    if not baseline_ready(device, profile):
-        return False
-    if not get_frozen_panel_keys(device):
-        return False
-    started = _monitoring_started_at(profile)
-    if not started:
-        return False
-    return datetime.now(timezone.utc) >= started + timedelta(seconds=1.0)
-
-
 def clear_sms_baseline(device: Device) -> None:
     meta = _meta_dict(device)
     meta.pop(BASELINE_META_KEY, None)
@@ -616,15 +599,10 @@ def _should_deliver_otp_record(
         return False
 
     push_id = _message_push_id(record)
-    if push_id is None:
-        return False
     hw = _messages_high_water(device)
+    if push_id is None:
+        return bool(firebase_key)
     if _is_synthetic_panel_key(push_id):
-        # Frozen shallow keys are source of truth — never body date (old OTP text has today).
-        if get_frozen_panel_keys(device):
-            return True
-        if profile and not _sms_after_monitoring_start(record, profile):
-            return False
         return True
     return push_id > hw
 
@@ -1359,10 +1337,7 @@ async def freeze_panel_inbox_baseline(
     records = await _fetch_panel_messages_for_poll(root, poll_id, timeout)
     keys: set[str] = set()
     for record in records:
-        sender = str(record.get("sender") or "")
-        body = str(record.get("message") or "")
         keys.add(_record_dedup_key(record))
-        keys.add(_content_dedup_key(sender, body))
     shallow = await _fetch_messages_shallow_keys(root, poll_id, timeout)
     keys |= shallow
     frozen_panel: set[str] = set(shallow)
@@ -1644,7 +1619,7 @@ async def _poll_messages_otp_only(
 
     db.refresh(device)
     db.refresh(profile)
-    if not monitoring_poll_ready(device, profile):
+    if not profile.is_monitoring:
         return 0
 
     root = firebase_root_url(firebase_url)
