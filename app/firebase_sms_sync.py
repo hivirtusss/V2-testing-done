@@ -574,6 +574,31 @@ def _bump_messages_high_water(device: Device, push_id: int) -> None:
     _save_meta(device, meta)
 
 
+def _inbox_row_identities(record: dict[str, Any]) -> set[str]:
+    ids: set[str] = {_record_dedup_key(record)}
+    fk = str(record.get("firebase_key") or "")
+    if fk:
+        ids.add(fk)
+        ids.add(fk.rsplit("/", 1)[-1])
+    pid = _message_push_id(record)
+    if pid is not None:
+        ids.add(str(pid))
+    return ids
+
+
+def _pin_inbox_row_handled(device: Device, record: dict[str, Any], db) -> None:
+    """Mark row seen + frozen so purane never replay; nayi row unaffected."""
+    ids = _inbox_row_identities(record)
+    mark_sms_keys_seen(device, ids)
+    meta = _meta_dict(device)
+    frozen = get_frozen_panel_keys(device) | ids
+    if len(frozen) > MAX_SEEN_KEYS:
+        frozen = set(list(frozen)[-MAX_SEEN_KEYS:])
+    meta[FROZEN_PANEL_KEYS_META] = list(frozen)
+    _save_meta(device, meta)
+    db.commit()
+
+
 def _row_known_before_monitoring(record: dict[str, Any], device: Device) -> bool:
     """Firebase row already on panel when /startmonitor freeze ran."""
     if _panel_row_frozen(record, device):
@@ -609,6 +634,8 @@ def _should_deliver_otp_record(
     if push_id is None:
         return bool(firebase_key)
     if _is_synthetic_panel_key(push_id):
+        if not get_frozen_panel_keys(device):
+            return False
         return True
     return push_id > hw
 
@@ -1343,8 +1370,8 @@ async def freeze_panel_inbox_baseline(
     records = await _fetch_panel_messages_for_poll(root, poll_id, timeout)
     keys: set[str] = set()
     for record in records:
-        keys.add(_record_dedup_key(record))
-    shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 6.0))
+        keys |= _inbox_row_identities(record)
+    shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 8.0))
     if not shallow:
         await asyncio.sleep(0.25)
         shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 6.0))
@@ -1383,6 +1410,8 @@ async def freeze_panel_inbox_baseline(
     _save_meta(device, meta)
     if db is not None:
         db.commit()
+    if not frozen_panel:
+        logger.warning("Panel inbox freeze empty device=%s — shallow fetch failed", poll_id)
     logger.info(
         "Panel inbox frozen device=%s keys=%s frozen=%s hw=%s",
         poll_id,
@@ -1643,6 +1672,7 @@ async def _poll_messages_otp_only(
 
     await _ensure_messages_high_water(profile, device, firebase_url, db)
     await _repair_inflated_high_water_mark(device, root, device_id, db)
+    db.refresh(device)
     high_water = _messages_high_water(device)
 
     try:
@@ -1672,7 +1702,7 @@ async def _poll_messages_otp_only(
         sender = str(record.get("sender") or "Unknown")
         body = str(record.get("message") or "")
         if _is_poll_noise_record(sender, body) or _is_outgoing_firebase_log(sender, body):
-            mark_sms_keys_seen(device, {_record_dedup_key(record)})
+            _pin_inbox_row_handled(device, record, db)
             continue
         candidates.append(record)
 
@@ -1703,15 +1733,14 @@ async def _poll_messages_otp_only(
         body = str(record.get("message") or "")
 
         if not try_claim_incoming_delivery(profile.telegram_user_id, sender, body):
-            mark_sms_keys_seen(device, {_record_dedup_key(record)})
+            _pin_inbox_row_handled(device, record, db)
             if push_id is not None:
                 _bump_messages_high_water(device, int(push_id))
             continue
 
-        mark_sms_keys_seen(device, {_record_dedup_key(record)})
+        _pin_inbox_row_handled(device, record, db)
         if push_id is not None:
             _bump_messages_high_water(device, int(push_id))
-        db.commit()
 
         inject_task = asyncio.create_task(
             forward_incoming_to_mynum(db, profile, device, sender, body)
