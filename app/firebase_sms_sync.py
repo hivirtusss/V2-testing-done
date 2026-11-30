@@ -111,6 +111,7 @@ BASELINE_AT_META_KEY = "firebase_sms_baseline_at"
 MESSAGES_HIGH_WATER_META = "firebase_messages_high_water"
 MESSAGES_POLL_ID_META = "firebase_messages_poll_id"
 HW_INIT_DONE_META = "firebase_hw_init_done"
+FROZEN_PANEL_KEYS_META = "firebase_frozen_panel_keys"
 SMS_PATHS_META_KEY = "firebase_sms_paths"
 MAX_SEEN_KEYS = 20000
 MAX_CACHED_SMS_PATHS = 50
@@ -337,6 +338,31 @@ def get_baseline_sms_keys(device: Device) -> set[str]:
     return set()
 
 
+def get_frozen_panel_keys(device: Device) -> set[str]:
+    meta = _meta_dict(device)
+    frozen = meta.get(FROZEN_PANEL_KEYS_META) or []
+    if isinstance(frozen, list):
+        return {str(item) for item in frozen}
+    return set()
+
+
+def _panel_row_frozen(record: dict[str, Any], device: Device) -> bool:
+    frozen = get_frozen_panel_keys(device)
+    if not frozen:
+        return False
+    firebase_key = str(record.get("firebase_key") or "")
+    if firebase_key and firebase_key in frozen:
+        return True
+    if firebase_key:
+        leaf = firebase_key.rsplit("/", 1)[-1]
+        if leaf and leaf in frozen:
+            return True
+    push_id = _message_push_id(record)
+    if push_id is not None and str(push_id) in frozen:
+        return True
+    return False
+
+
 def _set_baseline_sms_keys(device: Device, keys: set[str], started_at: datetime | None) -> None:
     meta = _meta_dict(device)
     meta[BASELINE_META_KEY] = list(keys)
@@ -370,6 +396,7 @@ def clear_sms_baseline(device: Device) -> None:
     meta.pop(MESSAGES_HIGH_WATER_META, None)
     meta.pop(HW_INIT_DONE_META, None)
     meta.pop(MESSAGES_POLL_ID_META, None)
+    meta.pop(FROZEN_PANEL_KEYS_META, None)
     _save_meta(device, meta)
 
 
@@ -459,6 +486,8 @@ async def _repair_inflated_high_water_mark(
     db,
 ) -> None:
     """One-shot fix when old baseline used max(all keys) — applies to every device automatically."""
+    if get_frozen_panel_keys(device):
+        return
     hw = _messages_high_water(device)
     if hw < _PANEL_SYNTHETIC_KEY_MIN:
         return
@@ -554,12 +583,16 @@ def _should_deliver_otp_record(
     firebase_key = str(record.get("firebase_key") or "")
     if firebase_key and firebase_key in baseline:
         return False
+    if _panel_row_frozen(record, device):
+        return False
 
     push_id = _message_push_id(record)
     if push_id is None:
         return False
     hw = _messages_high_water(device)
     if _is_synthetic_panel_key(push_id):
+        if profile and not _sms_after_monitoring_start(record, profile):
+            return False
         return True
     return push_id > hw
 
@@ -1071,21 +1104,25 @@ async def _fetch_panel_messages_for_poll(
     device_id: str,
     timeout: float,
 ) -> list[dict[str, Any]]:
-    """Full messages/{id} fetch — limitToLast misses OTP when keys are out of order."""
+    """Tail fetch — full inbox download times out on 5000+ message devices."""
     path = f"messages/{device_id}"
-    url = f"{root}/{path}.json"
+    fetch_timeout = max(timeout, 1.1)
+    url = (
+        f"{root}/{path}.json"
+        f'?orderBy="%24key"&limitToLast={PANEL_POLL_RECENT}'
+    )
     try:
-        data = await _fetch_json(url, timeout=timeout)
+        data = await _fetch_json(url, timeout=fetch_timeout)
     except httpx.HTTPError as exc:
-        logger.warning("Panel SMS full fetch failed %s: %s", path, exc)
+        logger.warning("Panel SMS tail fetch failed %s: %s", path, exc)
+        return []
+    if not isinstance(data, dict) or not data:
         return []
     records = _extract_sms_records(path, data)
     if not records:
         return []
     records.sort(key=_record_sort_key)
-    if len(records) > PANEL_POLL_RECENT:
-        records = records[-PANEL_POLL_RECENT:]
-    return records
+    return records[-PANEL_POLL_RECENT:]
 
 
 def _poll_firebase_url(profile: MonitorProfile, device: Device) -> str | None:
@@ -1296,6 +1333,17 @@ async def freeze_panel_inbox_baseline(
         keys.add(_content_dedup_key(sender, body))
     shallow = await _fetch_messages_shallow_keys(root, poll_id, timeout)
     keys |= shallow
+    frozen_panel: set[str] = set(shallow)
+    for path in shallow:
+        frozen_panel.add(path.rsplit("/", 1)[-1])
+    for record in records:
+        fk = str(record.get("firebase_key") or "")
+        if fk:
+            frozen_panel.add(fk)
+            frozen_panel.add(fk.rsplit("/", 1)[-1])
+        pid = _message_push_id(record)
+        if pid is not None:
+            frozen_panel.add(str(pid))
     incoming_hw = _max_incoming_push_id(records)
     for path in shallow:
         leaf = path.rsplit("/", 1)[-1]
@@ -1307,18 +1355,25 @@ async def freeze_panel_inbox_baseline(
             continue
     if _is_synthetic_panel_key(incoming_hw):
         incoming_hw = 0
+    meta = _meta_dict(device)
+    meta[FROZEN_PANEL_KEYS_META] = list(frozen_panel)
+    meta[HW_INIT_DONE_META] = True
+    meta[MESSAGES_HIGH_WATER_META] = int(incoming_hw)
+    if profile.started_at:
+        meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
     if keys:
         mark_sms_keys_seen(device, keys)
-        meta = _meta_dict(device)
         meta[BASELINE_META_KEY] = list(keys)
-        meta[HW_INIT_DONE_META] = True
-        meta[MESSAGES_HIGH_WATER_META] = int(incoming_hw)
-        if profile.started_at:
-            meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
-        _save_meta(device, meta)
-        if db is not None:
-            db.commit()
-    logger.info("Panel inbox frozen device=%s keys=%s", poll_id, len(keys))
+    _save_meta(device, meta)
+    if db is not None:
+        db.commit()
+    logger.info(
+        "Panel inbox frozen device=%s keys=%s frozen=%s hw=%s",
+        poll_id,
+        len(keys),
+        len(frozen_panel),
+        incoming_hw,
+    )
     return len(keys)
 
 
@@ -1328,6 +1383,8 @@ async def snapshot_firebase_sms_seen(
     db=None,
 ) -> int:
     """On monitoring start — mark every existing Firebase SMS as baseline (ignored)."""
+    if get_frozen_panel_keys(device):
+        return len(get_frozen_panel_keys(device))
     firebase_url = _resolve_device_firebase_url(profile, device)
     if not firebase_url:
         return 0
@@ -1380,10 +1437,8 @@ async def snapshot_firebase_sms_seen(
 
 
 def mark_monitoring_baseline_started(device: Device, profile: MonitorProfile, db=None) -> None:
-    """Mark baseline timestamp — high-water set by snapshot (or first poll init)."""
+    """Stamp monitor start — keep freeze baseline/seen/frozen intact."""
     meta = _meta_dict(device)
-    meta.pop(SEEN_META_KEY, None)
-    meta.pop(BASELINE_META_KEY, None)
     if profile.started_at:
         meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
     _save_meta(device, meta)
