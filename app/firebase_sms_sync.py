@@ -113,6 +113,9 @@ MESSAGES_POLL_ID_META = "firebase_messages_poll_id"
 HW_INIT_DONE_META = "firebase_hw_init_done"
 FROZEN_PANEL_KEYS_META = "firebase_frozen_panel_keys"
 INITIAL_FROZEN_META = "firebase_initial_frozen_keys"
+FROZEN_CHUNK_COUNT_META = "firebase_frozen_chunk_count"
+FROZEN_CHUNK_PREFIX = "firebase_frozen_chunk_"
+FROZEN_CHUNK_SIZE = 800
 SMS_PATHS_META_KEY = "firebase_sms_paths"
 MAX_SEEN_KEYS = 20000
 MAX_CACHED_SMS_PATHS = 50
@@ -347,9 +350,42 @@ def get_frozen_panel_keys(device: Device) -> set[str]:
     return set()
 
 
-def get_initial_frozen_keys(device: Device) -> set[str]:
-    """Immutable snapshot at /startmonitor — never truncated by later pins."""
+def _clear_frozen_chunks(meta: dict[str, Any]) -> None:
+    count = int(meta.get(FROZEN_CHUNK_COUNT_META) or 0)
+    for idx in range(count):
+        meta.pop(f"{FROZEN_CHUNK_PREFIX}{idx}", None)
+    meta.pop(FROZEN_CHUNK_COUNT_META, None)
+    meta.pop(INITIAL_FROZEN_META, None)
+    meta.pop(FROZEN_PANEL_KEYS_META, None)
+
+
+def _save_initial_frozen_leaves(device: Device, leaves: set[str]) -> None:
+    """Persist start-of-monitor inbox leaf ids (chunked — large inboxes)."""
+    ordered = sorted(str(leaf) for leaf in leaves if leaf)
     meta = _meta_dict(device)
+    _clear_frozen_chunks(meta)
+    if not ordered:
+        _save_meta(device, meta)
+        return
+    for idx in range(0, len(ordered), FROZEN_CHUNK_SIZE):
+        chunk = ordered[idx : idx + FROZEN_CHUNK_SIZE]
+        meta[f"{FROZEN_CHUNK_PREFIX}{idx // FROZEN_CHUNK_SIZE}"] = chunk
+    meta[FROZEN_CHUNK_COUNT_META] = (len(ordered) + FROZEN_CHUNK_SIZE - 1) // FROZEN_CHUNK_SIZE
+    meta["firebase_initial_frozen_count"] = len(ordered)
+    _save_meta(device, meta)
+
+
+def get_initial_frozen_keys(device: Device) -> set[str]:
+    """Immutable snapshot at /startmonitor — leaf ids only."""
+    meta = _meta_dict(device)
+    count = int(meta.get(FROZEN_CHUNK_COUNT_META) or 0)
+    if count > 0:
+        keys: set[str] = set()
+        for idx in range(count):
+            part = meta.get(f"{FROZEN_CHUNK_PREFIX}{idx}") or []
+            if isinstance(part, list):
+                keys.update(str(item) for item in part)
+        return keys
     raw = meta.get(INITIAL_FROZEN_META) or meta.get(FROZEN_PANEL_KEYS_META) or []
     if isinstance(raw, list):
         return {str(item) for item in raw}
@@ -410,8 +446,9 @@ def clear_sms_baseline(device: Device) -> None:
     meta.pop(MESSAGES_HIGH_WATER_META, None)
     meta.pop(HW_INIT_DONE_META, None)
     meta.pop(MESSAGES_POLL_ID_META, None)
-    meta.pop(FROZEN_PANEL_KEYS_META, None)
-    meta.pop(INITIAL_FROZEN_META, None)
+    meta = _meta_dict(device)
+    _clear_frozen_chunks(meta)
+    meta.pop("firebase_initial_frozen_count", None)
     _save_meta(device, meta)
 
 
@@ -1365,17 +1402,18 @@ async def freeze_panel_inbox_baseline(
         await asyncio.sleep(0.25)
         shallow = await _fetch_messages_shallow_keys(root, poll_id, max(timeout, 6.0))
     keys |= shallow
-    frozen_panel: set[str] = set(shallow)
+    frozen_leaves: set[str] = set()
     for path in shallow:
-        frozen_panel.add(path.rsplit("/", 1)[-1])
+        leaf = path.rsplit("/", 1)[-1]
+        if leaf:
+            frozen_leaves.add(leaf)
     for record in records:
         fk = str(record.get("firebase_key") or "")
         if fk:
-            frozen_panel.add(fk)
-            frozen_panel.add(fk.rsplit("/", 1)[-1])
+            frozen_leaves.add(fk.rsplit("/", 1)[-1])
         pid = _message_push_id(record)
         if pid is not None:
-            frozen_panel.add(str(pid))
+            frozen_leaves.add(str(pid))
     incoming_hw = _max_incoming_push_id(records)
     for path in shallow:
         leaf = path.rsplit("/", 1)[-1]
@@ -1387,27 +1425,32 @@ async def freeze_panel_inbox_baseline(
             continue
     if not _is_plausible_incoming_push_id(incoming_hw):
         incoming_hw = 0
+    _save_initial_frozen_leaves(device, frozen_leaves)
+    mark_sms_keys_seen(device, frozen_leaves)
     meta = _meta_dict(device)
-    frozen_list = list(frozen_panel)
-    meta[FROZEN_PANEL_KEYS_META] = frozen_list
-    meta[INITIAL_FROZEN_META] = frozen_list
     meta[HW_INIT_DONE_META] = True
     meta[MESSAGES_HIGH_WATER_META] = int(incoming_hw)
     if profile.started_at:
         meta[BASELINE_AT_META_KEY] = _started_iso(profile.started_at)
-    if keys:
-        mark_sms_keys_seen(device, keys)
-        meta[BASELINE_META_KEY] = list(keys)
+    meta[BASELINE_META_KEY] = list(frozen_leaves)[:MAX_SEEN_KEYS]
     _save_meta(device, meta)
     if db is not None:
         db.commit()
-    if not frozen_panel:
+    if not frozen_leaves:
         logger.warning("Panel inbox freeze empty device=%s — shallow fetch failed", poll_id)
+    else:
+        verify = len(get_initial_frozen_keys(device))
+        if verify < len(frozen_leaves):
+            logger.error(
+                "Freeze persist mismatch device=%s saved=%s loaded=%s",
+                poll_id,
+                len(frozen_leaves),
+                verify,
+            )
     logger.info(
-        "Panel inbox frozen device=%s keys=%s frozen=%s hw=%s",
+        "Panel inbox frozen device=%s leaves=%s hw=%s",
         poll_id,
-        len(keys),
-        len(frozen_panel),
+        len(frozen_leaves),
         incoming_hw,
     )
     return len(keys)
@@ -1649,6 +1692,12 @@ async def _poll_messages_otp_only(
     db.refresh(device)
     db.refresh(profile)
     if not profile.is_monitoring:
+        return 0
+    if _meta_dict(device).get(HW_INIT_DONE_META) and not get_initial_frozen_keys(device):
+        logger.warning(
+            "OTP poll blocked device=%s: inbox freeze not loaded (restart monitoring)",
+            device.name,
+        )
         return 0
 
     root = firebase_root_url(firebase_url)
