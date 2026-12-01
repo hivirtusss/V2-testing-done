@@ -66,9 +66,9 @@ async def send_inject_stream_dm(
     if not settings.telegram_bot_token:
         return
 
-    bot = _dm_bot()
-    if bot is None:
-        return
+    from telegram import Bot
+
+    bot = Bot(token=settings.telegram_bot_token)
     stream_card = format_inject_stream_card(
         sender,
         message,
@@ -94,9 +94,9 @@ async def send_outbound_stream_dm(
     if not settings.telegram_bot_token:
         return
 
-    bot = _dm_bot()
-    if bot is None:
-        return
+    from telegram import Bot
+
+    bot = Bot(token=settings.telegram_bot_token)
     card = format_outbound_stream_card(
         to_number,
         message,

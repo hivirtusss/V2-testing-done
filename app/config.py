@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     firebase_workers: int = 128
     otp_poll_interval_sec: float = 0.10
     otp_poll_timeout_sec: float = 0.38
-    channel_firebase_timeout_sec: float = 0.28
+    channel_firebase_timeout_sec: float = 0.50
     public_base_url: str = ""
     virtus_bot_url: str = ""
 

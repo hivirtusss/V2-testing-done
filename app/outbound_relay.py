@@ -121,32 +121,7 @@ async def relay_outgoing_text(
         text,
         channel_message_id=channel_message_id,
     )
-    sims = get_sim_list(device)
-    sim_index = profile.selected_sim_index or 0
-    sim_slot = sims[sim_index]["slot"] if sims else 1
-
-    dm_task = asyncio.create_task(
-        send_outbound_stream_dm(
-            profile.telegram_user_id,
-            outbound.to_number,
-            outbound.message,
-            sim_slot=sim_slot,
-            source=source,
-            relay_ms=1,
-        )
-    )
-    firebase_task = asyncio.create_task(push_outbound_to_firebase(profile, device, outbound))
-    try:
-        await dm_task
-    except Exception as exc:
-        logger.warning("Channel bot card failed user=%s: %s", profile.telegram_user_id, exc)
-
-    try:
-        command_id = await firebase_task
-    except Exception as exc:
-        logger.error("Channel Firebase failed user=%s: %s", profile.telegram_user_id, exc)
-        command_id = None
-
+    command_id = await push_outbound_to_firebase(profile, device, outbound)
     if command_id is None:
         outbound.status = "failed"
         db.commit()
@@ -162,12 +137,20 @@ async def relay_outgoing_text(
 
     outbound.status = "sent"
     db.commit()
+
+    sims = get_sim_list(device)
+    sim_index = profile.selected_sim_index or 0
+    sim_slot = sims[sim_index]["slot"] if sims else 1
     relay_ms = max(1, int((time.monotonic() - started) * 1000))
-    logger.info(
-        "Channel relay ok user=%s device=%s relay_ms=%s",
-        profile.telegram_user_id,
-        device.name,
-        relay_ms,
+    asyncio.create_task(
+        send_outbound_stream_dm(
+            profile.telegram_user_id,
+            outbound.to_number,
+            outbound.message,
+            sim_slot=sim_slot,
+            source=source,
+            relay_ms=relay_ms,
+        )
     )
     return outbound
 
