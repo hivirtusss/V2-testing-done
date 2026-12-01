@@ -907,7 +907,7 @@ async def show_device_by_id(
         profile.sim_selected = False
         profile.mynum_selected = False
     profile.active_device_id = device.id
-    if device.firebase_source_url and not profile.firebase_url:
+    if device.firebase_source_url:
         profile.firebase_url = normalize_firebase_url(device.firebase_source_url)
     device.owner_telegram_id = telegram_user_id
     device.is_active = True

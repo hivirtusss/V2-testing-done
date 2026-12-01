@@ -134,17 +134,38 @@ def _device_ids(device: Device) -> list[str]:
 
 
 def _resolve_device_firebase_url(profile: MonitorProfile, device: Device) -> str | None:
+    """OTP poll — only the Firebase DB tied to the selected device (no module fallback)."""
     from app.firebase_client import normalize_firebase_url
-    from app.firebase_sync import resolve_firebase_url
 
-    url = resolve_firebase_url(profile, device)
-    if url:
-        return normalize_firebase_url(url)
     if device.firebase_source_url:
         return normalize_firebase_url(device.firebase_source_url)
     if profile.firebase_url:
         return normalize_firebase_url(profile.firebase_url)
     return None
+
+
+async def _fetch_otp_message_records(
+    root: str,
+    device: Device,
+    *,
+    timeout: float,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Try messages/{id} for each known panel id (name + firebase_key leaf)."""
+    for device_id in _device_ids(device):
+        if not device_id:
+            continue
+        try:
+            records = await _fetch_path_records(root, f"messages/{device_id}", timeout)
+        except Exception:
+            continue
+        if records:
+            return device_id, records
+    name = (device.name or "").strip()
+    if name and name not in _device_ids(device):
+        records = await _fetch_path_records(root, f"messages/{name}", timeout)
+        if records:
+            return name, records
+    return "", []
 
 
 def _meta_dict(device: Device) -> dict[str, Any]:
@@ -1087,27 +1108,25 @@ async def _ensure_messages_high_water(
         return hw
 
     root = firebase_root_url(firebase_url)
-    device_id = (device.name or "").strip()
-    if not device_id:
-        return 0
-
     fetch_timeout = _otp_poll_timeout()
-    high_water = await _fetch_messages_high_water(root, device_id, fetch_timeout)
+    high_water = 0
+    for device_id in _device_ids(device):
+        if not device_id:
+            continue
+        hw = await _fetch_messages_high_water(root, device_id, fetch_timeout)
+        high_water = max(high_water, hw)
     if not high_water:
-        records = await _fetch_path_records(
-            root,
-            f"messages/{device_id}",
-            fetch_timeout,
-        )
-        push_ids = [pid for pid in (_message_push_id(record) for record in records) if pid]
-        if push_ids:
-            high_water = max(push_ids)
+        poll_id, records = await _fetch_otp_message_records(root, device, timeout=fetch_timeout)
+        if records:
+            push_ids = [pid for pid in (_message_push_id(record) for record in records) if pid]
+            if push_ids:
+                high_water = max(push_ids)
 
     _set_baseline_high_water(device, high_water, profile.started_at)
     db.commit()
     logger.info(
         "OTP high_water init device=%s high_water=%s (lock latest, no bulk)",
-        device_id,
+        device.name,
         high_water,
     )
     return high_water
@@ -1122,8 +1141,10 @@ async def _poll_messages_otp_only(
     """Single-path OTP poll: messages/{device_id} tail only -> bot DM."""
     from app.telegram_notify import send_otp_received_dm
 
-    device_id = (device.name or "").strip()
-    if not device_id:
+    poll_ids = [x for x in _device_ids(device) if x]
+    if not poll_ids and device.name:
+        poll_ids = [device.name.strip()]
+    if not poll_ids:
         logger.warning("OTP poll skip: empty device name")
         return 0
 
@@ -1131,15 +1152,29 @@ async def _poll_messages_otp_only(
     high_water = _messages_high_water(device)
 
     root = firebase_root_url(firebase_url)
-    path = f"messages/{device_id}"
+    fetch_timeout = _otp_poll_timeout()
+    device_id = ""
+    records: list[dict[str, Any]] = []
     try:
-        fetch_timeout = _otp_poll_timeout()
-        records = await asyncio.wait_for(
-            _fetch_path_records(root, path, fetch_timeout),
+        device_id, records = await asyncio.wait_for(
+            _fetch_otp_message_records(root, device, timeout=fetch_timeout),
             timeout=fetch_timeout + 0.18,
         )
     except (asyncio.TimeoutError, httpx.HTTPError, Exception) as exc:
-        logger.warning("OTP poll failed device=%s: %s", device_id, exc)
+        logger.warning(
+            "OTP poll failed device=%s firebase=%s: %s",
+            device.name,
+            firebase_url,
+            exc,
+        )
+        return 0
+    if not device_id:
+        logger.debug(
+            "OTP poll no messages path device=%s ids=%s firebase=%s",
+            device.name,
+            poll_ids,
+            firebase_url,
+        )
         return 0
 
     candidates: list[dict[str, Any]] = []
