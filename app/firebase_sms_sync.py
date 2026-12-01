@@ -103,6 +103,13 @@ TIME_FIELDS = (
 )
 RECENT_MESSAGES_LIMIT = 2
 _MESSAGES_DEVICE_PATH_RE = re.compile(r"^messages/[^/]+$")
+# Virtus inject/CHACHA nodes use timestamp-style keys; victim SMS use short numeric keys.
+INJECT_TIMESTAMP_KEY_MIN = 10**15
+COMPACT_HIGH_WATER_META = "firebase_messages_compact_high_water"
+COMPACT_SMS_FETCH_BANDS: tuple[tuple[str, str, int], ...] = (
+    ("1", "999", 8),
+    ("1000", "99999", 8),
+)
 SEEN_META_KEY = "firebase_sms_seen"
 BASELINE_META_KEY = "firebase_sms_baseline"
 BASELINE_AT_META_KEY = "firebase_sms_baseline_at"
@@ -144,6 +151,30 @@ def _resolve_device_firebase_url(profile: MonitorProfile, device: Device) -> str
     return None
 
 
+async def _fetch_compact_message_records(
+    root: str,
+    device_id: str,
+    *,
+    timeout: float,
+) -> list[dict[str, Any]]:
+    """Victim SMS live under short numeric keys; inject spam uses huge timestamp keys."""
+    path = f"messages/{device_id}"
+    records: list[dict[str, Any]] = []
+    for start, end, limit in COMPACT_SMS_FETCH_BANDS:
+        url = (
+            f"{root}/{path}.json"
+            f'?orderBy=%22%24key%22&startAt=%22{start}%22&endAt=%22{end}%22'
+            f"&limitToLast={limit}"
+        )
+        try:
+            data = await _fetch_json(url, timeout=timeout)
+        except httpx.HTTPError:
+            continue
+        if isinstance(data, dict) and data:
+            records.extend(_extract_sms_records(path, data))
+    return records
+
+
 async def _fetch_otp_message_records(
     root: str,
     device: Device,
@@ -155,14 +186,14 @@ async def _fetch_otp_message_records(
         if not device_id:
             continue
         try:
-            records = await _fetch_path_records(root, f"messages/{device_id}", timeout)
+            records = await _fetch_compact_message_records(root, device_id, timeout=timeout)
         except Exception:
             continue
         if records:
             return device_id, records
     name = (device.name or "").strip()
     if name and name not in _device_ids(device):
-        records = await _fetch_path_records(root, f"messages/{name}", timeout)
+        records = await _fetch_compact_message_records(root, name, timeout=timeout)
         if records:
             return name, records
     return "", []
@@ -240,6 +271,7 @@ def clear_sms_baseline(device: Device) -> None:
     meta.pop(BASELINE_AT_META_KEY, None)
     meta.pop(SEEN_META_KEY, None)
     meta.pop(MESSAGES_HIGH_WATER_META, None)
+    meta.pop(COMPACT_HIGH_WATER_META, None)
     _save_meta(device, meta)
 
 
@@ -261,6 +293,34 @@ def _messages_high_water(device: Device) -> int:
         return int(raw or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _compact_messages_high_water(device: Device) -> int:
+    meta = _meta_dict(device)
+    raw = meta.get(COMPACT_HIGH_WATER_META)
+    if raw is not None:
+        try:
+            compact = int(raw)
+            if compact > 0:
+                return compact
+        except (TypeError, ValueError):
+            pass
+    legacy = _messages_high_water(device)
+    if 0 < legacy < INJECT_TIMESTAMP_KEY_MIN:
+        return legacy
+    return 0
+
+
+def _delivery_high_water(device: Device, push_id: int) -> int:
+    if push_id >= INJECT_TIMESTAMP_KEY_MIN:
+        return _messages_high_water(device)
+    compact = _compact_messages_high_water(device)
+    if compact > 0:
+        return compact
+    legacy = _messages_high_water(device)
+    if legacy >= INJECT_TIMESTAMP_KEY_MIN:
+        return 0
+    return legacy
 
 
 def _is_new_after_high_water(record: dict[str, Any], device: Device) -> bool:
@@ -285,7 +345,9 @@ def _set_baseline_high_water(
     started_at: datetime | None,
 ) -> None:
     meta = _meta_dict(device)
-    meta[MESSAGES_HIGH_WATER_META] = int(high_water)
+    compact = high_water if high_water < INJECT_TIMESTAMP_KEY_MIN else _compact_messages_high_water(device)
+    meta[MESSAGES_HIGH_WATER_META] = int(compact)
+    meta[COMPACT_HIGH_WATER_META] = int(compact)
     meta[BASELINE_META_KEY] = []
     meta[SEEN_META_KEY] = []
     if started_at:
@@ -294,10 +356,14 @@ def _set_baseline_high_water(
 
 
 def _bump_messages_high_water(device: Device, push_id: int) -> None:
-    if push_id <= _messages_high_water(device):
+    if push_id >= INJECT_TIMESTAMP_KEY_MIN:
+        return
+    current = _compact_messages_high_water(device)
+    if push_id <= current:
         return
     meta = _meta_dict(device)
     meta[MESSAGES_HIGH_WATER_META] = push_id
+    meta[COMPACT_HIGH_WATER_META] = push_id
     _save_meta(device, meta)
 
 
@@ -310,7 +376,9 @@ def _should_deliver_otp_record(
     push_id = _message_push_id(record)
     if push_id is None:
         return False
-    return push_id > _messages_high_water(device)
+    if push_id >= INJECT_TIMESTAMP_KEY_MIN:
+        return False
+    return push_id > _delivery_high_water(device, push_id)
 
 
 def _parse_body_date(text: str) -> datetime | None:
@@ -715,21 +783,31 @@ def _extract_sms_records(path: str, value: Any) -> list[dict[str, Any]]:
 
 
 async def _fetch_messages_high_water(root: str, device_id: str, timeout: float) -> int:
-    """Latest push-id under messages/{device_id} at monitoring start."""
-    url = f"{root}/messages/{device_id}.json?orderBy=%22%24key%22&limitToLast=1"
-    try:
-        data = await _fetch_json(url, timeout=timeout)
-    except httpx.HTTPError:
-        return 0
-    if not isinstance(data, dict) or not data:
-        return 0
-    ids: list[int] = []
-    for key in data.keys():
+    """Latest victim SMS push-id (compact keys only — ignore inject timestamp tail)."""
+    high_water = 0
+    for start, end, limit in COMPACT_SMS_FETCH_BANDS:
+        url = (
+            f"{root}/messages/{device_id}.json"
+            f'?orderBy=%22%24key%22&startAt=%22{start}%22&endAt=%22{end}%22'
+            f"&limitToLast={limit}"
+        )
         try:
-            ids.append(int(key))
-        except ValueError:
+            data = await _fetch_json(url, timeout=timeout)
+        except httpx.HTTPError:
             continue
-    return max(ids) if ids else 0
+        if not isinstance(data, dict):
+            continue
+        for key, value in data.items():
+            if not isinstance(value, dict) or _is_inject_queue_entry(value):
+                continue
+            try:
+                push_id = int(key)
+            except ValueError:
+                continue
+            if push_id >= INJECT_TIMESTAMP_KEY_MIN:
+                continue
+            high_water = max(high_water, push_id)
+    return high_water
 
 
 async def _fetch_messages_shallow_keys(root: str, device_id: str, timeout: float) -> set[str]:
@@ -1103,7 +1181,7 @@ async def _ensure_messages_high_water(
     db,
 ) -> int:
     """First poll cycle — lock current Firebase tail without delivering backlog."""
-    hw = _messages_high_water(device)
+    hw = _compact_messages_high_water(device)
     if hw > 0:
         return hw
 
