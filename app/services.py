@@ -595,10 +595,36 @@ def _meta_from_remote(remote: dict, phone_fallback: str | None = None) -> dict:
     return meta
 
 
+# OTP poll state — must survive periodic Firebase device refresh (apply_remote_to_device).
+_OTP_POLL_STATE_KEYS = (
+    "firebase_messages_high_water",
+    "firebase_sms_seen",
+    "firebase_sms_baseline",
+    "firebase_sms_baseline_at",
+)
+
+
+def _preserve_otp_poll_meta(existing_meta_json: str | None, fresh: dict) -> dict:
+    if not existing_meta_json:
+        return fresh
+    try:
+        existing = json.loads(existing_meta_json)
+    except (json.JSONDecodeError, TypeError):
+        return fresh
+    if not isinstance(existing, dict):
+        return fresh
+    for key in _OTP_POLL_STATE_KEYS:
+        if key in existing:
+            fresh[key] = existing[key]
+    return fresh
+
+
 def apply_remote_to_device(db: Session, device: Device, remote: dict) -> Device:
     if remote.get("phone_number"):
         device.phone_number = normalize_phone(remote["phone_number"])
-    device.device_meta = json.dumps(_meta_from_remote(remote, device.phone_number))
+    prior_meta = device.device_meta
+    fresh_meta = _meta_from_remote(remote, device.phone_number)
+    device.device_meta = json.dumps(_preserve_otp_poll_meta(prior_meta, fresh_meta))
     device.last_seen = datetime.now(timezone.utc)
     device.is_active = is_device_online(remote)
     db.commit()
