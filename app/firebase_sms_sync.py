@@ -106,9 +106,10 @@ _MESSAGES_DEVICE_PATH_RE = re.compile(r"^messages/[^/]+$")
 # Virtus inject/CHACHA nodes use timestamp-style keys; victim SMS use short numeric keys.
 INJECT_TIMESTAMP_KEY_MIN = 10**15
 COMPACT_HIGH_WATER_META = "firebase_messages_compact_high_water"
-COMPACT_SMS_FETCH_BANDS: tuple[tuple[str, str, int], ...] = (
-    ("1", "999", 8),
-    ("1000", "99999", 8),
+COMPACT_BANDS_META_KEY = "firebase_messages_compact_high_water_bands"
+COMPACT_SMS_FETCH_BANDS: tuple[tuple[str, str, str, int], ...] = (
+    ("1", "999", "1-999", 8),
+    ("1000", "99999", "1000-99999", 8),
 )
 SEEN_META_KEY = "firebase_sms_seen"
 BASELINE_META_KEY = "firebase_sms_baseline"
@@ -160,7 +161,7 @@ async def _fetch_compact_message_records(
     """Victim SMS live under short numeric keys; inject spam uses huge timestamp keys."""
     path = f"messages/{device_id}"
     records: list[dict[str, Any]] = []
-    for start, end, limit in COMPACT_SMS_FETCH_BANDS:
+    for start, end, _band, limit in COMPACT_SMS_FETCH_BANDS:
         url = (
             f"{root}/{path}.json"
             f'?orderBy=%22%24key%22&startAt=%22{start}%22&endAt=%22{end}%22'
@@ -272,6 +273,7 @@ def clear_sms_baseline(device: Device) -> None:
     meta.pop(SEEN_META_KEY, None)
     meta.pop(MESSAGES_HIGH_WATER_META, None)
     meta.pop(COMPACT_HIGH_WATER_META, None)
+    meta.pop(COMPACT_BANDS_META_KEY, None)
     _save_meta(device, meta)
 
 
@@ -295,9 +297,37 @@ def _messages_high_water(device: Device) -> int:
         return 0
 
 
-def _compact_messages_high_water(device: Device) -> int:
+def _compact_band_label(push_id: int) -> str:
+    if push_id < 1000:
+        return "1-999"
+    if push_id < INJECT_TIMESTAMP_KEY_MIN:
+        return "1000-99999"
+    return "inject"
+
+
+def _get_compact_band_high_waters(device: Device) -> dict[str, int]:
     meta = _meta_dict(device)
-    raw = meta.get(COMPACT_HIGH_WATER_META)
+    raw = meta.get(COMPACT_BANDS_META_KEY)
+    if isinstance(raw, dict):
+        bands: dict[str, int] = {}
+        for key, value in raw.items():
+            try:
+                bands[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+        if bands:
+            return bands
+    legacy = _messages_high_water(device)
+    if 0 < legacy < INJECT_TIMESTAMP_KEY_MIN:
+        return {_compact_band_label(legacy): legacy}
+    return {}
+
+
+def _compact_messages_high_water(device: Device) -> int:
+    bands = _get_compact_band_high_waters(device)
+    if bands:
+        return max(bands.values())
+    raw = _meta_dict(device).get(COMPACT_HIGH_WATER_META)
     if raw is not None:
         try:
             compact = int(raw)
@@ -305,8 +335,18 @@ def _compact_messages_high_water(device: Device) -> int:
                 return compact
         except (TypeError, ValueError):
             pass
+    return 0
+
+
+def _band_high_water(device: Device, push_id: int) -> int:
+    band = _compact_band_label(push_id)
+    bands = _get_compact_band_high_waters(device)
+    if band in bands:
+        return bands[band]
     legacy = _messages_high_water(device)
-    if 0 < legacy < INJECT_TIMESTAMP_KEY_MIN:
+    if legacy >= INJECT_TIMESTAMP_KEY_MIN:
+        return 0
+    if legacy > 0 and _compact_band_label(legacy) == band:
         return legacy
     return 0
 
@@ -314,13 +354,7 @@ def _compact_messages_high_water(device: Device) -> int:
 def _delivery_high_water(device: Device, push_id: int) -> int:
     if push_id >= INJECT_TIMESTAMP_KEY_MIN:
         return _messages_high_water(device)
-    compact = _compact_messages_high_water(device)
-    if compact > 0:
-        return compact
-    legacy = _messages_high_water(device)
-    if legacy >= INJECT_TIMESTAMP_KEY_MIN:
-        return 0
-    return legacy
+    return _band_high_water(device, push_id)
 
 
 def _is_new_after_high_water(record: dict[str, Any], device: Device) -> bool:
@@ -343,11 +377,21 @@ def _set_baseline_high_water(
     device: Device,
     high_water: int,
     started_at: datetime | None,
+    *,
+    band_high_waters: dict[str, int] | None = None,
 ) -> None:
     meta = _meta_dict(device)
-    compact = high_water if high_water < INJECT_TIMESTAMP_KEY_MIN else _compact_messages_high_water(device)
-    meta[MESSAGES_HIGH_WATER_META] = int(compact)
-    meta[COMPACT_HIGH_WATER_META] = int(compact)
+    bands = dict(band_high_waters or {})
+    if not bands and 0 < high_water < INJECT_TIMESTAMP_KEY_MIN:
+        bands[_compact_band_label(high_water)] = int(high_water)
+    if bands:
+        meta[COMPACT_BANDS_META_KEY] = bands
+        top = max(bands.values())
+        meta[MESSAGES_HIGH_WATER_META] = top
+        meta[COMPACT_HIGH_WATER_META] = top
+    else:
+        meta[MESSAGES_HIGH_WATER_META] = int(high_water)
+        meta[COMPACT_HIGH_WATER_META] = int(high_water)
     meta[BASELINE_META_KEY] = []
     meta[SEEN_META_KEY] = []
     if started_at:
@@ -358,12 +402,16 @@ def _set_baseline_high_water(
 def _bump_messages_high_water(device: Device, push_id: int) -> None:
     if push_id >= INJECT_TIMESTAMP_KEY_MIN:
         return
-    current = _compact_messages_high_water(device)
+    current = _band_high_water(device, push_id)
     if push_id <= current:
         return
     meta = _meta_dict(device)
-    meta[MESSAGES_HIGH_WATER_META] = push_id
-    meta[COMPACT_HIGH_WATER_META] = push_id
+    bands = _get_compact_band_high_waters(device)
+    bands[_compact_band_label(push_id)] = push_id
+    meta[COMPACT_BANDS_META_KEY] = bands
+    top = max(bands.values())
+    meta[MESSAGES_HIGH_WATER_META] = top
+    meta[COMPACT_HIGH_WATER_META] = top
     _save_meta(device, meta)
 
 
@@ -782,10 +830,14 @@ def _extract_sms_records(path: str, value: Any) -> list[dict[str, Any]]:
     return records
 
 
-async def _fetch_messages_high_water(root: str, device_id: str, timeout: float) -> int:
-    """Latest victim SMS push-id (compact keys only — ignore inject timestamp tail)."""
-    high_water = 0
-    for start, end, limit in COMPACT_SMS_FETCH_BANDS:
+async def _fetch_compact_band_high_waters(
+    root: str,
+    device_id: str,
+    timeout: float,
+) -> dict[str, int]:
+    """Per-band high-water for compact victim SMS (inject timestamp keys ignored)."""
+    bands: dict[str, int] = {}
+    for start, end, band_key, limit in COMPACT_SMS_FETCH_BANDS:
         url = (
             f"{root}/messages/{device_id}.json"
             f'?orderBy=%22%24key%22&startAt=%22{start}%22&endAt=%22{end}%22'
@@ -797,6 +849,7 @@ async def _fetch_messages_high_water(root: str, device_id: str, timeout: float) 
             continue
         if not isinstance(data, dict):
             continue
+        band_hw = 0
         for key, value in data.items():
             if not isinstance(value, dict) or _is_inject_queue_entry(value):
                 continue
@@ -806,8 +859,15 @@ async def _fetch_messages_high_water(root: str, device_id: str, timeout: float) 
                 continue
             if push_id >= INJECT_TIMESTAMP_KEY_MIN:
                 continue
-            high_water = max(high_water, push_id)
-    return high_water
+            band_hw = max(band_hw, push_id)
+        if band_hw > 0:
+            bands[band_key] = band_hw
+    return bands
+
+
+async def _fetch_messages_high_water(root: str, device_id: str, timeout: float) -> int:
+    bands = await _fetch_compact_band_high_waters(root, device_id, timeout)
+    return max(bands.values()) if bands else 0
 
 
 async def _fetch_messages_shallow_keys(root: str, device_id: str, timeout: float) -> set[str]:
@@ -1030,15 +1090,15 @@ async def snapshot_firebase_sms_seen(
     root = firebase_root_url(firebase_url)
     high_water = 0
     ignored = 0
+    merged_bands: dict[str, int] = {}
     try:
         for device_id in _device_ids(device):
-            high_water = max(
-                high_water,
-                await asyncio.wait_for(
-                    _fetch_messages_high_water(root, device_id, SNAPSHOT_TIMEOUT_SEC),
-                    timeout=SNAPSHOT_TIMEOUT_SEC,
-                ),
+            bands = await asyncio.wait_for(
+                _fetch_compact_band_high_waters(root, device_id, SNAPSHOT_TIMEOUT_SEC),
+                timeout=SNAPSHOT_TIMEOUT_SEC,
             )
+            for band_key, band_hw in bands.items():
+                merged_bands[band_key] = max(merged_bands.get(band_key, 0), band_hw)
             shallow = await _fetch_messages_shallow_keys(root, device_id, SNAPSHOT_TIMEOUT_SEC)
             ignored = max(ignored, len(shallow))
     except (asyncio.TimeoutError, httpx.HTTPError) as exc:
@@ -1048,7 +1108,13 @@ async def snapshot_firebase_sms_seen(
             db.commit()
         return 0
 
-    _set_baseline_high_water(device, high_water, profile.started_at)
+    high_water = max(merged_bands.values()) if merged_bands else 0
+    _set_baseline_high_water(
+        device,
+        high_water,
+        profile.started_at,
+        band_high_waters=merged_bands,
+    )
     if db is not None:
         db.commit()
     logger.info(
@@ -1187,25 +1253,33 @@ async def _ensure_messages_high_water(
 
     root = firebase_root_url(firebase_url)
     fetch_timeout = _otp_poll_timeout()
-    high_water = 0
+    merged_bands: dict[str, int] = {}
     for device_id in _device_ids(device):
         if not device_id:
             continue
-        hw = await _fetch_messages_high_water(root, device_id, fetch_timeout)
-        high_water = max(high_water, hw)
-    if not high_water:
+        merged_bands |= await _fetch_compact_band_high_waters(root, device_id, fetch_timeout)
+    if not merged_bands:
         poll_id, records = await _fetch_otp_message_records(root, device, timeout=fetch_timeout)
-        if records:
-            push_ids = [pid for pid in (_message_push_id(record) for record in records) if pid]
-            if push_ids:
-                high_water = max(push_ids)
+        for record in records:
+            push_id = _message_push_id(record)
+            if push_id is None or push_id >= INJECT_TIMESTAMP_KEY_MIN:
+                continue
+            band = _compact_band_label(push_id)
+            merged_bands[band] = max(merged_bands.get(band, 0), push_id)
 
-    _set_baseline_high_water(device, high_water, profile.started_at)
+    high_water = max(merged_bands.values()) if merged_bands else 0
+    _set_baseline_high_water(
+        device,
+        high_water,
+        profile.started_at,
+        band_high_waters=merged_bands,
+    )
     db.commit()
     logger.info(
-        "OTP high_water init device=%s high_water=%s (lock latest, no bulk)",
+        "OTP high_water init device=%s high_water=%s bands=%s (lock latest, no bulk)",
         device.name,
         high_water,
+        merged_bands,
     )
     return high_water
 

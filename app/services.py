@@ -599,6 +599,7 @@ def _meta_from_remote(remote: dict, phone_fallback: str | None = None) -> dict:
 _OTP_POLL_STATE_KEYS = (
     "firebase_messages_high_water",
     "firebase_messages_compact_high_water",
+    "firebase_messages_compact_high_water_bands",
     "firebase_sms_seen",
     "firebase_sms_baseline",
     "firebase_sms_baseline_at",
