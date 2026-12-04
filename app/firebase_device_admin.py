@@ -212,11 +212,18 @@ async def restore_device_on_panel(
                     restored += 1
             except httpx.HTTPError as exc:
                 logger.warning("Restore PUT failed %s: %s", url, exc)
-    else:
-        try:
-            await register_device_on_firebase(panel_url, device, profile)
-            restored = 1
-        except Exception as exc:
-            logger.warning("Restore register failed device=%s: %s", device_id, exc)
+    try:
+        await register_device_on_firebase(panel_url, device, profile)
+        restored = max(restored, 1)
+        monitoring_url = f"{root}/devices/{device_id}/monitoring.json"
+        monitoring_payload = {
+            "active": bool(profile.is_monitoring),
+            "sim_index": profile.selected_sim_index or 0,
+        }
+        response = await client.put(monitoring_url, json=monitoring_payload, timeout=3.0)
+        if response.status_code == 200:
+            restored += 1
+    except Exception as exc:
+        logger.warning("Restore register/monitoring failed device=%s: %s", device_id, exc)
 
     return restored
